@@ -250,7 +250,7 @@ func (s *Server) noteConnectionFault(err error) {
 	if !suppressed && s.Faults != nil {
 		s.Faults.observeLogged()
 	}
-	if !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) {
+	if !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) && !isExpectedReadTimeout(err) {
 		log.Printf("decode frame error: %v", err)
 	}
 }

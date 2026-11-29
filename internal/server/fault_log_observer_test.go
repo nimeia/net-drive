@@ -2,8 +2,10 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"testing"
 )
 
@@ -15,6 +17,8 @@ func TestFaultLogObserverSuppressesExpectedConnectionErrors(t *testing.T) {
 		io.ErrUnexpectedEOF,
 		errors.New("write tcp 127.0.0.1:1->127.0.0.1:2: write: broken pipe"),
 		errors.New("read tcp 127.0.0.1:1->127.0.0.1:2: connection reset by peer"),
+		fmt.Errorf("read tcp 127.0.0.1:1->127.0.0.1:2: %w", os.ErrDeadlineExceeded),
+		&net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded},
 	}
 	for _, err := range cases {
 		if !obs.observeSuppressed(err) {
@@ -26,7 +30,7 @@ func TestFaultLogObserverSuppressesExpectedConnectionErrors(t *testing.T) {
 	}
 	obs.observeLogged()
 	snap := obs.Snapshot()
-	if snap.SuppressedNetClosed != 1 || snap.SuppressedEOF != 1 || snap.SuppressedUnexpectedEOF != 1 || snap.SuppressedBrokenPipe != 1 || snap.SuppressedConnReset != 1 || snap.Logged != 1 {
+	if snap.SuppressedNetClosed != 1 || snap.SuppressedEOF != 1 || snap.SuppressedUnexpectedEOF != 1 || snap.SuppressedBrokenPipe != 1 || snap.SuppressedConnReset != 1 || snap.SuppressedReadTimeout != 2 || snap.Logged != 1 {
 		t.Fatalf("snapshot = %+v", snap)
 	}
 }

@@ -168,7 +168,6 @@ func (j *journalBroker) ResyncForSession(sessionID, watchID uint64) (protocol.Re
 }
 
 func (j *journalBroker) Append(event protocol.WatchEvent) {
-	event.EventSeq = j.nextSeq.Add(1)
 	event.EventTime = protocol.NowRFC3339(j.now())
 	if event.Name == "" && event.Path != "" {
 		event.Name = filepath.Base(event.Path)
@@ -177,6 +176,11 @@ func (j *journalBroker) Append(event protocol.WatchEvent) {
 		event.OldName = filepath.Base(event.OldPath)
 	}
 	j.mu.Lock()
+	// The sequence has to be assigned under the lock. Assigning it first lets
+	// a later call append a higher sequence ahead of an earlier one. Poll can
+	// then deliver that higher sequence while latest, the tail, is still lower,
+	// and Ack rejects it.
+	event.EventSeq = j.nextSeq.Add(1)
 	j.events = append(j.events, event)
 	if len(j.events) > j.retention {
 		j.events = append([]protocol.WatchEvent(nil), j.events[len(j.events)-j.retention:]...)

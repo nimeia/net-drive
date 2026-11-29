@@ -1,8 +1,11 @@
 package server
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -125,6 +128,115 @@ func TestJournalResubscribeUnknownPreviousWatchUsesExplicitNode(t *testing.T) {
 	if results[0].StartSeq != 5 || results[0].AckedSeq != 5 {
 		t.Fatalf("start/acked = %d/%d, want 5/5", results[0].StartSeq, results[0].AckedSeq)
 	}
+}
+
+func TestJournalConcurrentAppendAckStaysWithinLatest(t *testing.T) {
+	root := t.TempDir()
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatalf("newMetadataBackend() error = %v", err)
+	}
+	const (
+		writers     = 32
+		perWriter   = 200
+		retention   = writers * perWriter
+		totalEvents = writers * perWriter
+	)
+	j := newJournalBroker(backend, time.Now, retention)
+	watchID, startSeq, err := j.Subscribe(backend.RootNodeID(), true)
+	if err != nil {
+		t.Fatalf("Subscribe() error = %v", err)
+	}
+
+	var appended atomic.Int64
+	errCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(writers + 1)
+	go func() {
+		defer wg.Done()
+		after := startSeq
+		for {
+			resp, pollErr := j.Poll(watchID, after, 128)
+			if pollErr != nil {
+				select {
+				case errCh <- pollErr:
+				default:
+				}
+				return
+			}
+			var prev uint64
+			for i, evt := range resp.Events {
+				if evt.EventSeq > resp.LatestSeq {
+					select {
+					case errCh <- fmt.Errorf("event seq %d exceeds latest %d", evt.EventSeq, resp.LatestSeq):
+					default:
+					}
+					return
+				}
+				if i > 0 && evt.EventSeq <= prev {
+					select {
+					case errCh <- fmt.Errorf("events out of order: %d then %d", prev, evt.EventSeq):
+					default:
+					}
+					return
+				}
+				prev = evt.EventSeq
+			}
+			if len(resp.Events) > 0 {
+				seq := resp.Events[len(resp.Events)-1].EventSeq
+				if _, ackErr := j.Ack(watchID, seq); ackErr != nil {
+					select {
+					case errCh <- ackErr:
+					default:
+					}
+					return
+				}
+				after = seq
+			}
+			if appended.Load() >= totalEvents && len(resp.Events) == 0 && after >= resp.LatestSeq {
+				return
+			}
+			if len(resp.Events) == 0 {
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	for writer := 0; writer < writers; writer++ {
+		go func(writer int) {
+			defer wg.Done()
+			for n := 0; n < perWriter; n++ {
+				j.Append(protocol.WatchEvent{
+					EventType: protocol.EventCreate,
+					Path:      fmt.Sprintf("w%d-%d.txt", writer, n),
+				})
+				appended.Add(1)
+			}
+		}(writer)
+	}
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		t.Fatalf("concurrent append/ack: %v", err)
+	default:
+	}
+
+	resp, err := j.Poll(watchID, 0, uint32(totalEvents))
+	if err != nil {
+		t.Fatalf("Poll(full) error = %v", err)
+	}
+	if len(resp.Events) != totalEvents {
+		t.Fatalf("retained events = %d, want %d", len(resp.Events), totalEvents)
+	}
+	for i, evt := range resp.Events {
+		want := uint64(i + 1)
+		if evt.EventSeq != want {
+			t.Fatalf("events[%d].EventSeq = %d, want %d", i, evt.EventSeq, want)
+		}
+	}
+	if resp.LatestSeq != totalEvents {
+		t.Fatalf("latest = %d, want %d", resp.LatestSeq, totalEvents)
+	}
+	t.Logf("concurrent appends=%d latest=%d ack accepted", totalEvents, resp.LatestSeq)
 }
 
 func TestJournalResubscribeIsIdempotentAndReplacesOldWatch(t *testing.T) {

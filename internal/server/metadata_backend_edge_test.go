@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -265,7 +266,10 @@ func TestMetadataBackendRejectsSymlinkEscape(t *testing.T) {
 	}
 	link := filepath.Join(root, "escape.txt")
 	if err := os.Symlink(outsideFile, link); err != nil {
-		t.Skipf("symlink creation is unavailable: %v", err)
+		if symlinkCreateDenied(err) {
+			t.Skipf("symlink creation is privilege-denied: %v", err)
+		}
+		t.Fatalf("Symlink() error = %v", err)
 	}
 	backend, err := newMetadataBackend(root)
 	if err != nil {
@@ -274,6 +278,49 @@ func TestMetadataBackendRejectsSymlinkEscape(t *testing.T) {
 	if _, err := backend.Lookup(backend.RootNodeID(), "escape.txt"); !errors.Is(err, errAccessDenied) {
 		t.Fatalf("Lookup(symlink escape) error = %v, want access denied", err)
 	}
+}
+
+func TestMetadataBackendOverwriteCreateRejectsSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.txt")
+	const original = "outside-bytes"
+	if err := os.WriteFile(outsideFile, []byte(original), 0o644); err != nil {
+		t.Fatalf("WriteFile(outside) error = %v", err)
+	}
+	link := filepath.Join(root, "escape.txt")
+	if err := os.Symlink(outsideFile, link); err != nil {
+		if symlinkCreateDenied(err) {
+			t.Skipf("symlink creation is privilege-denied: %v", err)
+		}
+		t.Fatalf("Symlink() error = %v", err)
+	}
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatalf("newMetadataBackend() error = %v", err)
+	}
+	_, _, createErr := backend.CreateFile(backend.RootNodeID(), "escape.txt", true)
+	if !errors.Is(createErr, errAccessDenied) {
+		t.Fatalf("CreateFile(overwrite symlink) error = %v, want errAccessDenied", createErr)
+	}
+	got, err := os.ReadFile(outsideFile)
+	if err != nil {
+		t.Fatalf("ReadFile(outside) error = %v", err)
+	}
+	if string(got) != original {
+		t.Fatalf("outside file = %q, want %q", got, original)
+	}
+	t.Logf("overwrite-create error=%v outside=%q unchanged", createErr, got)
+}
+
+func symlinkCreateDenied(err error) bool {
+	if os.IsPermission(err) {
+		return true
+	}
+	var errno syscall.Errno
+	// Windows ERROR_PRIVILEGE_NOT_HELD. Creating a symlink without
+	// SeCreateSymbolicLinkPrivilege or Developer Mode returns this.
+	return errors.As(err, &errno) && errno == 1314
 }
 
 func TestMetadataBackendInvalidHandleAndReadOnlyWriteErrors(t *testing.T) {

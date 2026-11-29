@@ -41,6 +41,9 @@ type workspaceWatcher struct {
 	lastScanAt   time.Time
 	lastError    error
 	changesFound uint64
+	// scanFn, when set, replaces the filesystem walk. Tests use it to feed a
+	// walk result that omitted a live file.
+	scanFn func() (map[string]workspaceEntrySignature, error)
 }
 
 func newWorkspaceWatcher(backend *metadataBackend, journal *journalBroker, interval time.Duration, maxEntries int) *workspaceWatcher {
@@ -95,10 +98,21 @@ func (w *workspaceWatcher) ScanOnce() error {
 	if err != nil {
 		return err
 	}
+	if current == nil {
+		current = map[string]workspaceEntrySignature{}
+	}
 
 	for path, previous := range w.snapshot {
 		next, ok := current[path]
 		if !ok {
+			// A walk that started before an internal rename can miss a file that
+			// is already in the snapshot. Confirm it is gone before dropping the
+			// node; otherwise a later open of that node returns not found.
+			full := filepath.Join(w.backend.rootPath, filepath.FromSlash(path))
+			if info, statErr := os.Lstat(full); statErr == nil && info.Mode()&os.ModeSymlink == 0 {
+				current[path] = signatureFromFileInfo(info)
+				continue
+			}
 			w.emitExternalChangeLocked(path, previous, protocol.EventDelete)
 			continue
 		}
@@ -191,6 +205,13 @@ func (w *workspaceWatcher) Status() workspaceWatcherStatus {
 }
 
 func (w *workspaceWatcher) scanWorkspace() (map[string]workspaceEntrySignature, error) {
+	if w.scanFn != nil {
+		return w.scanFn()
+	}
+	return w.walkWorkspace()
+}
+
+func (w *workspaceWatcher) walkWorkspace() (map[string]workspaceEntrySignature, error) {
 	result := make(map[string]workspaceEntrySignature)
 	err := filepath.WalkDir(w.backend.rootPath, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {

@@ -1,10 +1,14 @@
 package server
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"developer-mount/internal/protocol"
 )
 
 func TestMetadataBackendReadOnlyFlow(t *testing.T) {
@@ -790,5 +794,80 @@ func TestMetadataBackendHotDirLookupPrefetchUsesCachedSnapshot(t *testing.T) {
 	after := backend.RuntimeSnapshot().Diagnostics.DirRefresh.Count
 	if after != before {
 		t.Fatalf("DirRefresh.Count = %d, want %d for cached hot-dir prefetch", after, before)
+	}
+}
+
+func TestReadOnlyFlushSucceedsWithoutInternalErrorAndWritableFlushIsDurable(t *testing.T) {
+	const payload = "read-only-flush-payload"
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "hello.txt"), []byte(payload), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatalf("newMetadataBackend() error = %v", err)
+	}
+
+	entry, err := backend.Lookup(backend.RootNodeID(), "hello.txt")
+	if err != nil {
+		t.Fatalf("Lookup() error = %v", err)
+	}
+	const sessionID = uint64(7)
+	readHandle, _, err := backend.OpenFileForSession(sessionID, entry.NodeID, false, false)
+	if err != nil {
+		t.Fatalf("OpenFileForSession(read-only) error = %v", err)
+	}
+
+	flushErr := backend.FlushHandleForSession(sessionID, readHandle)
+	if flushErr != nil {
+		code := protocolErrorCodeForBackend(flushErr)
+		t.Fatalf("FlushHandleForSession(read-only) error = %v code=%s, want nil without access denied or %s", flushErr, code, protocol.ErrInternal)
+	}
+	data, eof, err := backend.ReadFileForSession(sessionID, readHandle, 0, 64)
+	if err != nil {
+		t.Fatalf("ReadFileForSession() error = %v", err)
+	}
+	if string(data) != payload || !eof {
+		t.Fatalf("read after flush = %q eof=%v, want %q eof=true", string(data), eof, payload)
+	}
+	disk, err := os.ReadFile(filepath.Join(root, "hello.txt"))
+	if err != nil {
+		t.Fatalf("ReadFile(disk) error = %v", err)
+	}
+	if !bytes.Equal(disk, []byte(payload)) {
+		t.Fatalf("disk bytes = %q, want %q", disk, payload)
+	}
+	if err := backend.CloseHandleForSession(sessionID, readHandle); err != nil {
+		t.Fatalf("CloseHandleForSession(read-only) error = %v", err)
+	}
+	if err := backend.FlushHandleForSession(sessionID, readHandle); !errors.Is(err, errInvalidHandle) {
+		t.Fatalf("FlushHandleForSession(closed) error = %v, want errInvalidHandle", err)
+	}
+
+	beforeSync := backend.RuntimeSnapshot().Diagnostics.FlushSync.Count
+	const written = "durable-bytes"
+	if _, writeHandle, err := backend.CreateFileForSession(sessionID, backend.RootNodeID(), "saved.txt", false); err != nil {
+		t.Fatalf("CreateFileForSession() error = %v", err)
+	} else {
+		if _, _, err := backend.WriteFileForSession(sessionID, writeHandle, 0, []byte(written)); err != nil {
+			t.Fatalf("WriteFileForSession() error = %v", err)
+		}
+		if err := backend.FlushHandleForSession(sessionID, writeHandle); err != nil {
+			t.Fatalf("FlushHandleForSession(writable) error = %v", err)
+		}
+		afterSync := backend.RuntimeSnapshot().Diagnostics.FlushSync.Count
+		if afterSync <= beforeSync {
+			t.Fatalf("FlushSync.Count = %d, want > %d so a writable flush still syncs", afterSync, beforeSync)
+		}
+		saved, err := os.ReadFile(filepath.Join(root, "saved.txt"))
+		if err != nil {
+			t.Fatalf("ReadFile(saved.txt) error = %v", err)
+		}
+		if string(saved) != written {
+			t.Fatalf("durable bytes = %q, want %q", saved, written)
+		}
+		if err := backend.CloseHandleForSession(sessionID, writeHandle); err != nil {
+			t.Fatalf("CloseHandleForSession(writable) error = %v", err)
+		}
 	}
 }

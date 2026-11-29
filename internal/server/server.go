@@ -198,9 +198,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		}
 		header, payload, err := transport.DecodeFrame(conn)
 		if err != nil {
-			if !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) {
-				log.Printf("decode frame error: %v", err)
-			}
+			s.noteConnectionFault(err)
 			return
 		}
 		s.dispatch(conn, &state, header, payload)
@@ -244,11 +242,34 @@ func (s *Server) dispatch(conn net.Conn, state *connectionState, header protocol
 	}
 }
 
+func (s *Server) noteConnectionFault(err error) {
+	if err == nil {
+		return
+	}
+	suppressed := s.Faults != nil && s.Faults.observeSuppressed(err)
+	if !suppressed && s.Faults != nil {
+		s.Faults.observeLogged()
+	}
+	if !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) {
+		log.Printf("decode frame error: %v", err)
+	}
+}
+
 func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header protocol.Header, payload []byte) {
+	started := time.Now()
+	op := ""
+	failed := false
+	defer func() {
+		if op != "" && s.Control != nil {
+			s.Control.observe(op, time.Since(started), failed)
+		}
+	}()
 	switch header.Opcode {
 	case protocol.OpcodeHelloReq:
+		op = "hello"
 		req, err := transport.DecodePayload[protocol.HelloReq](payload)
 		if err != nil {
+			failed = true
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid hello payload", false, nil)
 			return
 		}
@@ -260,6 +281,7 @@ func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header p
 			}
 		}
 		if selected == 0 {
+			failed = true
 			s.writeError(conn, header, protocol.ErrUnsupportedVersion, "no compatible protocol version", false, nil)
 			return
 		}
@@ -273,16 +295,20 @@ func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header p
 		}
 		s.writeResponse(conn, header, protocol.OpcodeHelloResp, 0, resp)
 	case protocol.OpcodeAuthReq:
+		op = "auth"
 		if !state.helloDone {
+			failed = true
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "hello required before auth", false, nil)
 			return
 		}
 		req, err := transport.DecodePayload[protocol.AuthReq](payload)
 		if err != nil {
+			failed = true
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid auth payload", false, nil)
 			return
 		}
 		if req.Scheme != "dev-token" || len(req.Token) > 4096 || !secureTokenEqual(req.Token, s.AuthToken) {
+			failed = true
 			state.authFailures++
 			if state.authFailures >= 5 {
 				state.blocked = true
@@ -296,16 +322,20 @@ func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header p
 		resp := protocol.AuthResp{Authenticated: true, PrincipalID: state.principalID, DisplayName: "Developer", GrantedFeature: protocol.DefaultCapabilities().Features}
 		s.writeResponse(conn, header, protocol.OpcodeAuthResp, 0, resp)
 	case protocol.OpcodeCreateSessionReq:
+		op = "create_session"
 		if !state.authenticated {
+			failed = true
 			s.writeError(conn, header, protocol.ErrAuthRequired, "authentication required", false, map[string]any{"operation": "CreateSession"})
 			return
 		}
 		req, err := transport.DecodePayload[protocol.CreateSessionReq](payload)
 		if err != nil {
+			failed = true
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid create-session payload", false, nil)
 			return
 		}
 		if req.ClientInstanceID == "" || len(req.ClientInstanceID) > 256 || len(req.MountName) > 256 {
+			failed = true
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid client instance or mount name", false, nil)
 			return
 		}
@@ -322,26 +352,32 @@ func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header p
 		resp := protocol.CreateSessionResp{SessionID: session.ID, LeaseSeconds: session.LeaseSeconds, ExpiresAt: protocol.NowRFC3339(session.ExpiresAt), State: session.State}
 		s.writeResponse(conn, header, protocol.OpcodeCreateSessionResp, session.ID, resp)
 	case protocol.OpcodeResumeSessionReq:
+		op = "resume_session"
 		if !state.helloDone || !state.authenticated {
+			failed = true
 			s.writeError(conn, header, protocol.ErrAuthRequired, "authentication required before resume", false, nil)
 			return
 		}
 		req, err := transport.DecodePayload[protocol.ResumeSessionReq](payload)
 		if err != nil {
+			failed = true
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid resume-session payload", false, nil)
 			return
 		}
 		now := s.Now()
 		session, found, active, matched := s.SessionManager.Resume(req.SessionID, req.ClientInstanceID, now)
 		if !found {
+			failed = true
 			s.writeError(conn, header, protocol.ErrSessionNotFound, "session not found", false, nil)
 			return
 		}
 		if !matched {
+			failed = true
 			s.writeError(conn, header, protocol.ErrAccessDenied, "client instance mismatch", false, map[string]any{"operation": "ResumeSession"})
 			return
 		}
 		if !active {
+			failed = true
 			s.writeError(conn, header, protocol.ErrSessionExpired, "session expired", false, nil)
 			return
 		}
@@ -351,26 +387,32 @@ func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header p
 		resp := protocol.ResumeSessionResp{SessionID: session.ID, LeaseSeconds: session.LeaseSeconds, ExpiresAt: protocol.NowRFC3339(session.ExpiresAt), State: session.State}
 		s.writeResponse(conn, header, protocol.OpcodeResumeSessionResp, session.ID, resp)
 	case protocol.OpcodeHeartbeatReq:
+		op = "heartbeat"
 		if !state.authenticated || state.sessionID == 0 {
+			failed = true
 			s.writeError(conn, header, protocol.ErrAuthRequired, "active authenticated session required", false, nil)
 			return
 		}
 		req, err := transport.DecodePayload[protocol.HeartbeatReq](payload)
 		if err != nil {
+			failed = true
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid heartbeat payload", false, nil)
 			return
 		}
 		if req.SessionID != header.SessionID || req.SessionID != state.sessionID {
+			failed = true
 			s.writeError(conn, header, protocol.ErrAccessDenied, "session does not belong to this connection", false, nil)
 			return
 		}
 		now := s.Now()
 		session, found, active := s.SessionManager.Heartbeat(req.SessionID, now)
 		if !found {
+			failed = true
 			s.writeError(conn, header, protocol.ErrSessionNotFound, "session not found", false, nil)
 			return
 		}
 		if !active {
+			failed = true
 			s.writeError(conn, header, protocol.ErrSessionExpired, "session expired", false, nil)
 			return
 		}

@@ -226,6 +226,7 @@ func (fs *fuseFileSystem) Readdir(
 
 	cookie := uint64(offset - 2)
 	for {
+		requested := cookie
 		page, status := fs.callbacks.ReadDirectory(handleID, cookie, 256)
 		if status != StatusSuccess {
 			return fuseErrno(status)
@@ -242,7 +243,7 @@ func (fs *fuseFileSystem) Readdir(
 		if page.EOF {
 			return 0
 		}
-		if page.NextCookie <= cookie {
+		if page.NextCookie <= requested {
 			return -fuse.EIO
 		}
 		cookie = page.NextCookie

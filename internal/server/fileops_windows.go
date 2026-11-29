@@ -28,6 +28,12 @@ var (
 	setFileInformationByHandleW = syscall.NewLazyDLL("kernel32.dll").NewProc("SetFileInformationByHandle")
 )
 
+// Windows file creation is case-insensitive, so an exclusive create reports
+// an existing different-case name without a directory listing.
+func createNeedsCaseProbe(overwrite bool) bool {
+	return overwrite
+}
+
 func openFileShared(path string, flag int, perm os.FileMode) (*os.File, error) {
 	_ = perm
 	name, err := syscall.UTF16PtrFromString(path)

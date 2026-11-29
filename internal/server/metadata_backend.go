@@ -50,6 +50,7 @@ type fileHandle struct {
 	file           *os.File
 	size           int64
 	writable       bool
+	metadataFresh  bool
 	deleteOnClose  bool
 	pathDetached   bool
 	closed         bool
@@ -512,13 +513,15 @@ func (b *metadataBackend) CreateFileForSession(sessionID, parentNodeID uint64, n
 	if parentInfo.FileType != protocol.FileTypeDirectory {
 		return protocol.NodeInfo{}, 0, errNotDir
 	}
-	if actualName, lookupErr := b.caseInsensitiveChildName(parent.relPath, name); lookupErr == nil {
-		if !overwrite {
-			return protocol.NodeInfo{}, 0, errAlreadyExists
+	if createNeedsCaseProbe(overwrite) {
+		if actualName, lookupErr := b.caseInsensitiveChildName(parent.relPath, name); lookupErr == nil {
+			if !overwrite {
+				return protocol.NodeInfo{}, 0, errAlreadyExists
+			}
+			name = actualName
+		} else if !os.IsNotExist(lookupErr) {
+			return protocol.NodeInfo{}, 0, lookupErr
 		}
-		name = actualName
-	} else if !os.IsNotExist(lookupErr) {
-		return protocol.NodeInfo{}, 0, lookupErr
 	}
 	relPath := strings.TrimPrefix(filepath.Join(parent.relPath, name), string(filepath.Separator))
 	abs, err := b.secureAbsPath(relPath, true)
@@ -650,6 +653,7 @@ func (b *metadataBackend) WriteFileForSession(sessionID, handleID uint64, offset
 		h.size = end
 	}
 	newSize := h.size
+	h.metadataFresh = false
 	b.invalidateEntry(h.relPath)
 	b.diag.writeFinalize.observe(time.Since(started))
 	return n, newSize, nil
@@ -664,10 +668,16 @@ func (b *metadataBackend) FlushHandleForSession(sessionID, handleID uint64) erro
 	if err != nil {
 		return err
 	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if h.closed {
 		return errInvalidHandle
+	}
+	if !h.writable {
+		// Windows Sync on a read-only handle returns "Access is denied", and
+		// the request path reports that as ERR_INTERNAL. This handle did not
+		// write the file, so there is nothing to make durable.
+		return nil
 	}
 	started := time.Now()
 	if err := h.file.Sync(); err != nil {
@@ -676,14 +686,39 @@ func (b *metadataBackend) FlushHandleForSession(sessionID, handleID uint64) erro
 	}
 	b.diag.flushSync.observe(time.Since(started))
 	started = time.Now()
-	b.invalidateEntry(h.relPath)
-	if _, err := b.refreshNodeInfo(h.relPath, h.parentID); err != nil {
-		b.invalidateDirSnapshot(h.parentID)
+	if err := b.publishHandleMetadata(h); err != nil {
 		b.diag.flushFinalize.observe(time.Since(started))
 		return err
 	}
-	b.refreshNodeInfoAndPatchParent(h.relPath, h.parentID)
+	h.metadataFresh = true
 	b.diag.flushFinalize.observe(time.Since(started))
+	return nil
+}
+
+func (b *metadataBackend) publishHandleMetadata(h *fileHandle) error {
+	info, err := h.file.Stat()
+	if err != nil {
+		b.invalidateDirSnapshot(h.parentID)
+		return err
+	}
+	fileType := protocol.FileTypeFile
+	if info.IsDir() {
+		fileType = protocol.FileTypeDirectory
+	}
+	entry := protocol.NodeInfo{
+		NodeID:       h.nodeID,
+		ParentNodeID: h.parentID,
+		Name:         info.Name(),
+		FileType:     fileType,
+		Size:         info.Size(),
+		Mode:         uint32(info.Mode()),
+		ModTime:      protocol.NowRFC3339(info.ModTime()),
+	}
+	b.mu.Lock()
+	delete(b.negativeCache, h.relPath)
+	b.attrCache[h.relPath] = attrCacheEntry{info: entry, expiresAt: b.now().Add(b.cacheTTL)}
+	b.mu.Unlock()
+	b.upsertCachedDirSnapshot(h.parentID, entry)
 	return nil
 }
 
@@ -711,6 +746,7 @@ func (b *metadataBackend) TruncateHandleForSession(sessionID, handleID uint64, s
 		return 0, err
 	}
 	h.size = size
+	h.metadataFresh = true
 	b.invalidateEntry(h.relPath)
 	b.refreshNodeInfoAndPatchParent(h.relPath, h.parentID)
 	return size, nil
@@ -787,7 +823,7 @@ func (b *metadataBackend) CloseHandleForSession(sessionID, handleID uint64) erro
 		b.recordNegative(h.relPath)
 		return nil
 	}
-	if h.writable {
+	if h.writable && !h.metadataFresh {
 		b.invalidateEntry(h.relPath)
 		b.refreshNodeInfoAndPatchParent(h.relPath, h.parentID)
 	}
@@ -1031,19 +1067,38 @@ func (b *metadataBackend) refreshDirSnapshot(nodeID uint64) ([]protocol.DirEntry
 	items := make([]protocol.DirEntry, 0, len(entries))
 	for _, entry := range entries {
 		childRel := strings.TrimPrefix(filepath.Join(rec.relPath, entry.Name()), string(filepath.Separator))
-		// Directory snapshots stay metadata-only. Prefetching each child here
-		// would warm every small file in a large directory on a single OpenDir.
-		childInfo, err := b.nodeInfoForSnapshotPath(childRel, nodeID)
-		if err != nil {
+		// Use the enumeration's own file info. A second stat per child makes
+		// OpenDir of a busy directory exceed the client request timeout.
+		info, infoErr := entry.Info()
+		if infoErr != nil {
 			continue
 		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			childInfo, err := b.nodeInfoForSnapshotPath(childRel, nodeID)
+			if err != nil {
+				continue
+			}
+			items = append(items, protocol.DirEntry{
+				NodeID:   childInfo.NodeID,
+				Name:     childInfo.Name,
+				FileType: childInfo.FileType,
+				Size:     childInfo.Size,
+				Mode:     childInfo.Mode,
+				ModTime:  childInfo.ModTime,
+			})
+			continue
+		}
+		fileType := protocol.FileTypeFile
+		if info.IsDir() {
+			fileType = protocol.FileTypeDirectory
+		}
 		items = append(items, protocol.DirEntry{
-			NodeID:   childInfo.NodeID,
-			Name:     childInfo.Name,
-			FileType: childInfo.FileType,
-			Size:     childInfo.Size,
-			Mode:     childInfo.Mode,
-			ModTime:  childInfo.ModTime,
+			NodeID:   b.ensureNode(childRel, nodeID),
+			Name:     info.Name(),
+			FileType: fileType,
+			Size:     info.Size(),
+			Mode:     uint32(info.Mode()),
+			ModTime:  protocol.NowRFC3339(info.ModTime()),
 		})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
@@ -1584,6 +1639,15 @@ func (b *metadataBackend) absPath(relPath string) string {
 
 func (b *metadataBackend) secureAbsPath(relPath string, allowMissingFinal bool) (string, error) {
 	candidate := b.absPath(relPath)
+	// A missing single-component name cannot be a symlink yet, so it cannot
+	// point outside the root. An existing name still needs the symlink walk:
+	// overwrite-create would otherwise follow a root symlink and truncate the
+	// outside target.
+	if allowMissingFinal && isValidSingleName(relPath) {
+		if _, statErr := os.Lstat(candidate); os.IsNotExist(statErr) {
+			return candidate, nil
+		}
+	}
 	lexicalRel, err := filepath.Rel(b.rootPath, candidate)
 	if err != nil || lexicalRel == ".." || strings.HasPrefix(lexicalRel, ".."+string(filepath.Separator)) || filepath.IsAbs(lexicalRel) {
 		return "", errAccessDenied

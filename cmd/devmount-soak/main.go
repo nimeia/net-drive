@@ -888,6 +888,24 @@ func watchWorker(ctx context.Context, cli *client.Client, watchID, after uint64,
 		if err != nil {
 			return err
 		}
+		if poll.Overflow || poll.NeedsResync {
+			started = time.Now()
+			resync, err := cli.Resync(watchID)
+			metrics.add("watch_resync", time.Since(started))
+			if err != nil {
+				return err
+			}
+			ackSeq := resync.SnapshotSeq
+			if after > ackSeq {
+				ackSeq = after
+			}
+			if _, err := cli.AckEvents(watchID, ackSeq); err != nil {
+				return err
+			}
+			after = ackSeq
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
 		if len(poll.Events) == 0 {
 			time.Sleep(25 * time.Millisecond)
 			continue

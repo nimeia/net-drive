@@ -159,6 +159,52 @@ func TestWorkspaceWatcherInternalDirectoryRenameRefreshesSubtree(t *testing.T) {
 	}
 }
 
+func TestScanOnceKeepsLiveFileMissedByWalk(t *testing.T) {
+	root := t.TempDir()
+	payload := []byte("kept-live")
+	if err := os.WriteFile(filepath.Join(root, "live.txt"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := backend.Lookup(backend.RootNodeID(), "live.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := newJournalBroker(backend, time.Now, 64)
+	watchID, startSeq, err := journal.Subscribe(backend.RootNodeID(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watcher := newWorkspaceWatcher(backend, journal, time.Hour, 100)
+	if err := watcher.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	watcher.scanFn = func() (map[string]workspaceEntrySignature, error) {
+		return map[string]workspaceEntrySignature{}, nil
+	}
+	if err := watcher.ScanOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if events := pollWatcherEvents(t, journal, watchID, startSeq); len(events) != 0 {
+		t.Fatalf("missed walk emitted events = %+v", events)
+	}
+	handleID, _, err := backend.OpenFile(entry.NodeID, false, false)
+	if err != nil {
+		t.Fatalf("OpenFile(live) error = %v", err)
+	}
+	data, _, err := backend.ReadFile(handleID, 0, 64)
+	if err != nil {
+		t.Fatalf("ReadFile(live) error = %v", err)
+	}
+	if string(data) != string(payload) {
+		t.Fatalf("live bytes = %q, want %q", data, payload)
+	}
+	_ = backend.CloseHandle(handleID)
+}
+
 func pollWatcherEvents(t *testing.T, journal *journalBroker, watchID, afterSeq uint64) []protocol.WatchEvent {
 	t.Helper()
 	resp, err := journal.Poll(watchID, afterSeq, 32)

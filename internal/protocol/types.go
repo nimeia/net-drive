@@ -33,18 +33,22 @@ const (
 	OpcodeHeartbeatResp     Opcode = 10
 	OpcodeErrorResp         Opcode = 11
 
-	OpcodeLookupReq    Opcode = 20
-	OpcodeLookupResp   Opcode = 21
-	OpcodeGetAttrReq   Opcode = 22
-	OpcodeGetAttrResp  Opcode = 23
-	OpcodeOpenDirReq   Opcode = 24
-	OpcodeOpenDirResp  Opcode = 25
-	OpcodeReadDirReq   Opcode = 26
-	OpcodeReadDirResp  Opcode = 27
-	OpcodeRenameReq    Opcode = 28
-	OpcodeRenameResp   Opcode = 29
-	OpcodeCloseDirReq  Opcode = 30
-	OpcodeCloseDirResp Opcode = 31
+	OpcodeLookupReq     Opcode = 20
+	OpcodeLookupResp    Opcode = 21
+	OpcodeGetAttrReq    Opcode = 22
+	OpcodeGetAttrResp   Opcode = 23
+	OpcodeOpenDirReq    Opcode = 24
+	OpcodeOpenDirResp   Opcode = 25
+	OpcodeReadDirReq    Opcode = 26
+	OpcodeReadDirResp   Opcode = 27
+	OpcodeRenameReq     Opcode = 28
+	OpcodeRenameResp    Opcode = 29
+	OpcodeCloseDirReq   Opcode = 30
+	OpcodeCloseDirResp  Opcode = 31
+	OpcodeCreateDirReq  Opcode = 32
+	OpcodeCreateDirResp Opcode = 33
+	OpcodeRemoveDirReq  Opcode = 34
+	OpcodeRemoveDirResp Opcode = 35
 
 	OpcodeOpenReq              Opcode = 40
 	OpcodeOpenResp             Opcode = 41
@@ -63,21 +67,25 @@ const (
 	OpcodeCloseReq             Opcode = 54
 	OpcodeCloseResp            Opcode = 55
 
-	OpcodeSubscribeReq   Opcode = 60
-	OpcodeSubscribeResp  Opcode = 61
-	OpcodePollEventsReq  Opcode = 62
-	OpcodePollEventsResp Opcode = 63
-	OpcodeAckEventsReq   Opcode = 64
-	OpcodeAckEventsResp  Opcode = 65
-	OpcodeResyncReq      Opcode = 66
-	OpcodeResyncResp     Opcode = 67
+	OpcodeSubscribeReq    Opcode = 60
+	OpcodeSubscribeResp   Opcode = 61
+	OpcodePollEventsReq   Opcode = 62
+	OpcodePollEventsResp  Opcode = 63
+	OpcodeAckEventsReq    Opcode = 64
+	OpcodeAckEventsResp   Opcode = 65
+	OpcodeResyncReq       Opcode = 66
+	OpcodeResyncResp      Opcode = 67
+	OpcodeUnsubscribeReq  Opcode = 68
+	OpcodeUnsubscribeResp Opcode = 69
 
-	OpcodeRecoverHandlesReq  Opcode = 70
-	OpcodeRecoverHandlesResp Opcode = 71
-	OpcodeRevalidateReq      Opcode = 72
-	OpcodeRevalidateResp     Opcode = 73
-	OpcodeResubscribeReq     Opcode = 74
-	OpcodeResubscribeResp    Opcode = 75
+	OpcodeRecoverHandlesReq     Opcode = 70
+	OpcodeRecoverHandlesResp    Opcode = 71
+	OpcodeRevalidateReq         Opcode = 72
+	OpcodeRevalidateResp        Opcode = 73
+	OpcodeResubscribeReq        Opcode = 74
+	OpcodeResubscribeResp       Opcode = 75
+	OpcodeRecoverDirCursorsReq  Opcode = 76
+	OpcodeRecoverDirCursorsResp Opcode = 77
 )
 
 const (
@@ -235,14 +243,6 @@ type ReadDirResp struct {
 	EOF        bool       `json:"eof"`
 }
 
-type CloseDirReq struct {
-	DirCursorID uint64 `json:"dir_cursor_id"`
-}
-
-type CloseDirResp struct {
-	Closed bool `json:"closed"`
-}
-
 type RenameReq struct {
 	SrcParentNodeID uint64 `json:"src_parent_node_id"`
 	SrcName         string `json:"src_name"`
@@ -253,6 +253,32 @@ type RenameReq struct {
 
 type RenameResp struct {
 	Entry NodeInfo `json:"entry"`
+}
+
+type CloseDirReq struct {
+	DirCursorID uint64 `json:"dir_cursor_id"`
+}
+
+type CloseDirResp struct {
+	Closed bool `json:"closed"`
+}
+
+type CreateDirReq struct {
+	ParentNodeID uint64 `json:"parent_node_id"`
+	Name         string `json:"name"`
+}
+
+type CreateDirResp struct {
+	Entry NodeInfo `json:"entry"`
+}
+
+type RemoveDirReq struct {
+	ParentNodeID uint64 `json:"parent_node_id"`
+	Name         string `json:"name"`
+}
+
+type RemoveDirResp struct {
+	Removed bool `json:"removed"`
 }
 
 type OpenReq struct {
@@ -409,6 +435,14 @@ type ResyncResp struct {
 	Entries     []SnapshotEntry `json:"entries"`
 }
 
+type UnsubscribeReq struct {
+	WatchID uint64 `json:"watch_id"`
+}
+
+type UnsubscribeResp struct {
+	Unsubscribed bool `json:"unsubscribed"`
+}
+
 type RecoverHandleSpec struct {
 	PreviousHandleID uint64 `json:"previous_handle_id,omitempty"`
 	NodeID           uint64 `json:"node_id"`
@@ -471,6 +505,26 @@ type ResubscribeResp struct {
 	Watches []ResubscribeResult `json:"watches"`
 }
 
+type RecoverDirCursorSpec struct {
+	PreviousDirCursorID uint64 `json:"previous_dir_cursor_id"`
+	NodeID              uint64 `json:"node_id"`
+}
+
+type RecoverDirCursorsReq struct {
+	Cursors []RecoverDirCursorSpec `json:"cursors"`
+}
+
+type RecoverDirCursorResult struct {
+	PreviousDirCursorID uint64 `json:"previous_dir_cursor_id"`
+	DirCursorID         uint64 `json:"dir_cursor_id,omitempty"`
+	NodeID              uint64 `json:"node_id"`
+	Error               string `json:"error,omitempty"`
+}
+
+type RecoverDirCursorsResp struct {
+	Cursors []RecoverDirCursorResult `json:"cursors"`
+}
+
 type ErrorCode string
 
 const (
@@ -485,6 +539,7 @@ const (
 	ErrAlreadyExists      ErrorCode = "ERR_ALREADY_EXISTS"
 	ErrNotDir             ErrorCode = "ERR_NOT_DIR"
 	ErrIsDir              ErrorCode = "ERR_IS_DIR"
+	ErrDirectoryNotEmpty  ErrorCode = "ERR_DIRECTORY_NOT_EMPTY"
 	ErrInvalidHandle      ErrorCode = "ERR_INVALID_HANDLE"
 	ErrAccessDenied       ErrorCode = "ERR_ACCESS_DENIED"
 	ErrWatchNotFound      ErrorCode = "ERR_WATCH_NOT_FOUND"
@@ -505,10 +560,11 @@ func DefaultCapabilities() CapabilitySet {
 		Channels:  []string{"control", "metadata", "data", "events", "recovery"},
 		Features: []string{
 			"auth-basic", "session-create", "resume-session", "heartbeat",
-			"lookup", "getattr", "readdir", "read-open",
+			"lookup", "getattr", "readdir", "close-dir", "create-dir", "remove-dir", "read-open",
 			"create", "write", "flush", "truncate", "rename", "delete-on-close",
-			"watcher-journal", "subscribe", "poll-events", "ack-events", "resync-snapshot",
+			"watcher-journal", "subscribe", "poll-events", "ack-events", "resync-snapshot", "unsubscribe",
 			"recover-handles", "revalidate-cache", "resubscribe-watch",
+			"recover-dir-cursors",
 		},
 	}
 }

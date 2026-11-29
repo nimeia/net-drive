@@ -11,11 +11,17 @@ import (
 )
 
 type watchSubscription struct {
-	ID        uint64
-	NodeID    uint64
-	RelPath   string
-	Recursive bool
-	AckedSeq  uint64
+	ID             uint64
+	OwnerSessionID uint64
+	NodeID         uint64
+	RelPath        string
+	Recursive      bool
+	AckedSeq       uint64
+}
+
+type recoveredWatchKey struct {
+	sessionID       uint64
+	previousWatchID uint64
 }
 
 type journalBroker struct {
@@ -26,9 +32,10 @@ type journalBroker struct {
 	nextSeq     atomic.Uint64
 	nextWatchID atomic.Uint64
 
-	mu      observedRWMutex
-	events  []protocol.WatchEvent
-	watches map[uint64]*watchSubscription
+	mu               observedRWMutex
+	events           []protocol.WatchEvent
+	watches          map[uint64]*watchSubscription
+	recoveredWatches map[recoveredWatchKey]uint64
 }
 
 func newJournalBroker(backend *metadataBackend, now func() time.Time, retention int) *journalBroker {
@@ -36,10 +43,11 @@ func newJournalBroker(backend *metadataBackend, now func() time.Time, retention 
 		retention = 256
 	}
 	j := &journalBroker{
-		backend:   backend,
-		now:       now,
-		retention: retention,
-		watches:   make(map[uint64]*watchSubscription),
+		backend:          backend,
+		now:              now,
+		retention:        retention,
+		watches:          make(map[uint64]*watchSubscription),
+		recoveredWatches: make(map[recoveredWatchKey]uint64),
 	}
 	j.nextWatchID.Store(5000)
 	return j
@@ -54,7 +62,17 @@ func (j *journalBroker) latestSeq() uint64 {
 	return j.events[len(j.events)-1].EventSeq
 }
 
+func (j *journalBroker) Counts() (events, watches int) {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	return len(j.events), len(j.watches)
+}
+
 func (j *journalBroker) Subscribe(nodeID uint64, recursive bool) (uint64, uint64, error) {
+	return j.SubscribeForSession(0, nodeID, recursive)
+}
+
+func (j *journalBroker) SubscribeForSession(sessionID, nodeID uint64, recursive bool) (uint64, uint64, error) {
 	relPath, err := j.backend.RelPathByNodeID(nodeID)
 	if err != nil {
 		return 0, 0, err
@@ -62,13 +80,17 @@ func (j *journalBroker) Subscribe(nodeID uint64, recursive bool) (uint64, uint64
 	watchID := j.nextWatchID.Add(1)
 	startSeq := j.latestSeq()
 	j.mu.Lock()
-	j.watches[watchID] = &watchSubscription{ID: watchID, NodeID: nodeID, RelPath: relPath, Recursive: recursive, AckedSeq: startSeq}
+	j.watches[watchID] = &watchSubscription{ID: watchID, OwnerSessionID: sessionID, NodeID: nodeID, RelPath: relPath, Recursive: recursive, AckedSeq: startSeq}
 	j.mu.Unlock()
 	return watchID, startSeq, nil
 }
 
 func (j *journalBroker) Poll(watchID, afterSeq uint64, maxEvents uint32) (protocol.PollEventsResp, error) {
-	watch, err := j.watchByID(watchID)
+	return j.PollForSession(0, watchID, afterSeq, maxEvents)
+}
+
+func (j *journalBroker) PollForSession(sessionID, watchID, afterSeq uint64, maxEvents uint32) (protocol.PollEventsResp, error) {
+	watch, err := j.watchForSession(sessionID, watchID)
 	if err != nil {
 		return protocol.PollEventsResp{}, err
 	}
@@ -104,11 +126,22 @@ func (j *journalBroker) Poll(watchID, afterSeq uint64, maxEvents uint32) (protoc
 }
 
 func (j *journalBroker) Ack(watchID, eventSeq uint64) (uint64, error) {
+	return j.AckForSession(0, watchID, eventSeq)
+}
+
+func (j *journalBroker) AckForSession(sessionID, watchID, eventSeq uint64) (uint64, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	watch, ok := j.watches[watchID]
 	if !ok {
 		return 0, fmt.Errorf("watch not found")
+	}
+	if watch.OwnerSessionID != sessionID {
+		return 0, errAccessDenied
+	}
+	latest := latestSeqFromSlice(j.events)
+	if eventSeq > latest {
+		return watch.AckedSeq, fmt.Errorf("ack sequence %d exceeds latest %d", eventSeq, latest)
 	}
 	if eventSeq > watch.AckedSeq {
 		watch.AckedSeq = eventSeq
@@ -117,15 +150,21 @@ func (j *journalBroker) Ack(watchID, eventSeq uint64) (uint64, error) {
 }
 
 func (j *journalBroker) Resync(watchID uint64) (protocol.ResyncResp, error) {
-	watch, err := j.watchByID(watchID)
+	return j.ResyncForSession(0, watchID)
+}
+
+func (j *journalBroker) ResyncForSession(sessionID, watchID uint64) (protocol.ResyncResp, error) {
+	watch, err := j.watchForSession(sessionID, watchID)
 	if err != nil {
 		return protocol.ResyncResp{}, err
 	}
+	j.mu.RLock()
+	defer j.mu.RUnlock()
 	entries, err := j.backend.SnapshotSubtree(watch.NodeID, watch.Recursive)
 	if err != nil {
 		return protocol.ResyncResp{}, err
 	}
-	return protocol.ResyncResp{WatchID: watchID, SnapshotSeq: j.latestSeq(), Entries: entries}, nil
+	return protocol.ResyncResp{WatchID: watchID, SnapshotSeq: latestSeqFromSlice(j.events), Entries: entries}, nil
 }
 
 func (j *journalBroker) Append(event protocol.WatchEvent) {
@@ -146,13 +185,23 @@ func (j *journalBroker) Append(event protocol.WatchEvent) {
 }
 
 func (j *journalBroker) watchByID(watchID uint64) (*watchSubscription, error) {
+	return j.watchForSession(0, watchID)
+}
+
+func (j *journalBroker) watchForSession(sessionID, watchID uint64) (*watchSubscription, error) {
 	j.mu.RLock()
 	watch, ok := j.watches[watchID]
+	var copyWatch watchSubscription
+	if ok {
+		copyWatch = *watch
+	}
 	j.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("watch not found")
 	}
-	copyWatch := *watch
+	if copyWatch.OwnerSessionID != sessionID {
+		return nil, errAccessDenied
+	}
 	return &copyWatch, nil
 }
 
@@ -200,13 +249,40 @@ func cleanEventPath(path string) string {
 }
 
 func (j *journalBroker) Resubscribe(specs []protocol.ResubscribeSpec) ([]protocol.ResubscribeResult, error) {
+	return j.ResubscribeForSession(0, specs)
+}
+
+func (j *journalBroker) ResubscribeForSession(sessionID uint64, specs []protocol.ResubscribeSpec) ([]protocol.ResubscribeResult, error) {
 	results := make([]protocol.ResubscribeResult, 0, len(specs))
 	for _, spec := range specs {
+		recoveryKey := recoveredWatchKey{sessionID: sessionID, previousWatchID: spec.PreviousWatchID}
+		j.mu.RLock()
+		recoveredWatchID, recovered := j.recoveredWatches[recoveryKey]
+		recoveredWatchPtr := j.watches[recoveredWatchID]
+		var recoveredWatch watchSubscription
+		if recoveredWatchPtr != nil {
+			recoveredWatch = *recoveredWatchPtr
+		}
+		j.mu.RUnlock()
+		if recovered && recoveredWatchPtr != nil && recoveredWatch.OwnerSessionID == sessionID {
+			results = append(results, protocol.ResubscribeResult{
+				PreviousWatchID: spec.PreviousWatchID,
+				WatchID:         recoveredWatch.ID,
+				StartSeq:        recoveredWatch.AckedSeq,
+				AckedSeq:        recoveredWatch.AckedSeq,
+			})
+			continue
+		}
+
 		startSeq := spec.AfterSeq
 		j.mu.RLock()
-		oldWatch, ok := j.watches[spec.PreviousWatchID]
+		oldWatchPtr, ok := j.watches[spec.PreviousWatchID]
+		var oldWatch watchSubscription
+		if oldWatchPtr != nil {
+			oldWatch = *oldWatchPtr
+		}
 		j.mu.RUnlock()
-		if ok {
+		if ok && oldWatch.OwnerSessionID == sessionID {
 			if spec.NodeID == 0 {
 				spec.NodeID = oldWatch.NodeID
 			}
@@ -221,9 +297,74 @@ func (j *journalBroker) Resubscribe(specs []protocol.ResubscribeSpec) ([]protoco
 		}
 		watchID := j.nextWatchID.Add(1)
 		j.mu.Lock()
-		j.watches[watchID] = &watchSubscription{ID: watchID, NodeID: spec.NodeID, RelPath: relPath, Recursive: spec.Recursive, AckedSeq: startSeq}
+		if ok && oldWatch.OwnerSessionID == sessionID {
+			delete(j.watches, spec.PreviousWatchID)
+			for key, recoveredWatchID := range j.recoveredWatches {
+				if recoveredWatchID == spec.PreviousWatchID {
+					delete(j.recoveredWatches, key)
+				}
+			}
+		}
+		j.watches[watchID] = &watchSubscription{ID: watchID, OwnerSessionID: sessionID, NodeID: spec.NodeID, RelPath: relPath, Recursive: spec.Recursive, AckedSeq: startSeq}
+		if spec.PreviousWatchID != 0 {
+			j.recoveredWatches[recoveryKey] = watchID
+		}
 		j.mu.Unlock()
 		results = append(results, protocol.ResubscribeResult{PreviousWatchID: spec.PreviousWatchID, WatchID: watchID, StartSeq: startSeq, AckedSeq: startSeq})
 	}
 	return results, nil
+}
+
+func (j *journalBroker) UnsubscribeForSession(sessionID, watchID uint64) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	watch, ok := j.watches[watchID]
+	if !ok {
+		return fmt.Errorf("watch not found")
+	}
+	if watch.OwnerSessionID != sessionID {
+		return errAccessDenied
+	}
+	delete(j.watches, watchID)
+	for key, recoveredWatchID := range j.recoveredWatches {
+		if recoveredWatchID == watchID {
+			delete(j.recoveredWatches, key)
+		}
+	}
+	return nil
+}
+
+func (j *journalBroker) CloseSession(sessionID uint64) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for id, watch := range j.watches {
+		if watch.OwnerSessionID == sessionID {
+			delete(j.watches, id)
+		}
+	}
+	for key := range j.recoveredWatches {
+		if key.sessionID == sessionID {
+			delete(j.recoveredWatches, key)
+		}
+	}
+}
+
+func (j *journalBroker) CloseAll() {
+	j.mu.Lock()
+	clear(j.watches)
+	clear(j.recoveredWatches)
+	j.mu.Unlock()
+}
+
+func (j *journalBroker) MovePath(srcRel, dstRel string) {
+	srcRel = cleanEventPath(srcRel)
+	dstRel = cleanEventPath(dstRel)
+	prefix := srcRel + "/"
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, watch := range j.watches {
+		if watch.RelPath == srcRel || strings.HasPrefix(watch.RelPath, prefix) {
+			watch.RelPath = dstRel + strings.TrimPrefix(watch.RelPath, srcRel)
+		}
+	}
 }

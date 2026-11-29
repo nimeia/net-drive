@@ -92,3 +92,20 @@ func TestDecodeFrameNegativePaths(t *testing.T) {
 		}
 	})
 }
+
+func TestDecodeFrameRejectsOversizedFrameBeforeAllocation(t *testing.T) {
+	var prefix [4]byte
+	binary.BigEndian.PutUint32(prefix[:], MaxFrameSize+1)
+	if _, _, err := DecodeFrame(bytes.NewReader(prefix[:])); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("DecodeFrame() error = %v, want frame limit error", err)
+	}
+}
+
+func TestEncodeFrameRejectsOversizedPayload(t *testing.T) {
+	payload := struct {
+		Data []byte `json:"data"`
+	}{Data: make([]byte, MaxFrameSize)}
+	if _, err := EncodeFrame(protocol.Header{}, payload); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("EncodeFrame() error = %v, want frame limit error", err)
+	}
+}

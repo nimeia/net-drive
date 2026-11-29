@@ -1,6 +1,7 @@
 package winfsp
 
 import (
+	"developer-mount/internal/clientcore"
 	"developer-mount/internal/mountcore"
 	"developer-mount/internal/protocol"
 	adapterpkg "developer-mount/internal/winfsp/adapter"
@@ -94,5 +95,12 @@ func TestCallbacksMapReadOnlyFlow(t *testing.T) {
 	sec, status = callbacks.GetSecurity(fileOpen.HandleID)
 	if status != StatusSuccess || sec.CleanupState != "delete-on-close-denied" {
 		t.Fatalf("GetSecurity(after-cleanup) = %+v status=0x%08x", sec, uint32(status))
+	}
+}
+
+func TestMapDirectoryNotEmptyProtocolError(t *testing.T) {
+	err := &clientcore.ProtocolError{Code: protocol.ErrDirectoryNotEmpty, Message: "directory not empty"}
+	if got := mapError(err); got != StatusDirectoryNotEmpty {
+		t.Fatalf("mapError() = 0x%08x, want 0x%08x", uint32(got), uint32(StatusDirectoryNotEmpty))
 	}
 }

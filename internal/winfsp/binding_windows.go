@@ -43,7 +43,7 @@ func probeBinding(config HostConfig) (BindingInfo, error) {
 	}
 	if strings.TrimSpace(config.MountPoint) == "" {
 		info.PreflightError = "mount point is required"
-		return info, fmt.Errorf(info.PreflightError)
+		return info, fmt.Errorf("%s", info.PreflightError)
 	}
 	if shouldSkipNativePreflight(config.MountPoint) {
 		info.PreflightOK = true

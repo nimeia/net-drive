@@ -1,9 +1,11 @@
 package server
 
 import (
+	"crypto/tls"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoadServerConfig(t *testing.T) {
@@ -30,6 +32,101 @@ func TestLoadServerConfig(t *testing.T) {
 			t.Fatalf("LoadServerConfig() error = nil, want invalid json error")
 		}
 	})
+
+	t.Run("unknown-and-trailing-fields", func(t *testing.T) {
+		for _, body := range []string{
+			`{"addr":"127.0.0.1:1","unknown":true}`,
+			`{"addr":"127.0.0.1:1"} {"root_path":"."}`,
+		} {
+			path := filepath.Join(t.TempDir(), "invalid.json")
+			if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadServerConfig(path); err == nil {
+				t.Fatalf("LoadServerConfig(%q) error = nil", body)
+			}
+		}
+	})
+}
+
+func TestServerConfigEnvironmentAndValidation(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("DEVMOUNT_TEST_TOKEN", "environment-secret")
+	enabled := false
+	s := New("127.0.0.1:17890")
+	cfg := ServerConfig{
+		RootPath:            root,
+		AuthTokenEnv:        "DEVMOUNT_TEST_TOKEN",
+		WatchEnabled:        &enabled,
+		WatchIntervalMillis: 500,
+		WatchMaxEntries:     1234,
+		MaxConnections:      42,
+	}
+	if err := cfg.ApplyToServer(s); err != nil {
+		t.Fatal(err)
+	}
+	if s.AuthToken != "environment-secret" || !s.DisableWatch || s.WatchInterval != 500*time.Millisecond || s.WatchMaxEntries != 1234 || s.MaxConnections != 42 {
+		t.Fatalf("server config = %+v", s)
+	}
+	if err := s.ValidateConfiguration(); err != nil {
+		t.Fatalf("ValidateConfiguration() error = %v", err)
+	}
+
+	s.Addr = "0.0.0.0:17890"
+	if err := s.ValidateConfiguration(); err == nil {
+		t.Fatal("non-loopback plaintext configuration unexpectedly passed")
+	}
+	s.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{{Certificate: [][]byte{{1}}}}}
+	if err := s.ValidateConfiguration(); err != nil {
+		t.Fatalf("TLS non-loopback configuration error = %v", err)
+	}
+	if err := ValidateStatusAddress("0.0.0.0:17891"); err == nil {
+		t.Fatal("non-loopback status address unexpectedly passed")
+	}
+}
+
+func TestServerConnectionLimitAccounting(t *testing.T) {
+	s := New("127.0.0.1:17890")
+	s.MaxConnections = 1
+	if !s.tryAcquireConnection() {
+		t.Fatal("first connection slot was rejected")
+	}
+	if s.tryAcquireConnection() {
+		t.Fatal("second connection slot was accepted above limit")
+	}
+	s.activeConns.Add(-1)
+	if !s.tryAcquireConnection() {
+		t.Fatal("released connection slot was not reusable")
+	}
+	s.activeConns.Add(-1)
+}
+
+func TestServerConfigRejectsConflictingSecretsAndIncompleteTLS(t *testing.T) {
+	s := New("127.0.0.1:17890")
+	if err := (ServerConfig{AuthToken: "one", AuthTokenEnv: "TOKEN"}).ApplyToServer(s); err == nil {
+		t.Fatal("conflicting authentication sources unexpectedly passed")
+	}
+	if err := (ServerConfig{TLSCertFile: "cert.pem"}).ApplyToServer(s); err == nil {
+		t.Fatal("incomplete TLS configuration unexpectedly passed")
+	}
+}
+
+func TestServerConfigurationRejectsWeakSecretsAndInvalidTLS(t *testing.T) {
+	s := New("127.0.0.1:17890")
+	s.RootPath = t.TempDir()
+	s.AuthToken = "too-short"
+	if err := s.ValidateConfiguration(); err == nil {
+		t.Fatal("short authentication token unexpectedly passed")
+	}
+	s.AuthToken = "sufficiently-long-test-token"
+	s.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS11, Certificates: []tls.Certificate{{Certificate: [][]byte{{1}}}}}
+	if err := s.ValidateConfiguration(); err == nil {
+		t.Fatal("TLS 1.1 configuration unexpectedly passed")
+	}
+	s.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	if err := s.ValidateConfiguration(); err == nil {
+		t.Fatal("TLS configuration without a certificate unexpectedly passed")
+	}
 }
 
 func TestServerConfigApplyToServer(t *testing.T) {

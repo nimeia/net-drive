@@ -51,7 +51,7 @@ func (c *Client) CreateSession(clientInstanceID string, leaseSeconds uint32) (pr
 	if err != nil {
 		return protocol.CreateSessionResp{}, err
 	}
-	c.SessionID = resp.SessionID
+	c.setSessionID(resp.SessionID)
 	c.stateMu.Lock()
 	c.state.ClientInstanceID = clientInstanceID
 	c.state.LeaseSeconds = resp.LeaseSeconds
@@ -62,18 +62,18 @@ func (c *Client) CreateSession(clientInstanceID string, leaseSeconds uint32) (pr
 }
 
 func (c *Client) ResumeSession(sessionID uint64, clientInstanceID string) (protocol.ResumeSessionResp, error) {
-	prev := c.SessionID
-	c.SessionID = sessionID
+	prev := c.sessionID()
+	c.setSessionID(sessionID)
 	resp, err := requestDecode[protocol.ResumeSessionResp](c, protocol.ChannelControl, protocol.OpcodeResumeSessionReq, protocol.ResumeSessionReq{
 		SessionID:           sessionID,
 		ClientInstanceID:    clientInstanceID,
 		LastKnownServerTime: protocol.NowRFC3339(time.Now()),
 	})
 	if err != nil {
-		c.SessionID = prev
+		c.setSessionID(prev)
 		return protocol.ResumeSessionResp{}, err
 	}
-	c.SessionID = resp.SessionID
+	c.setSessionID(resp.SessionID)
 	c.stateMu.Lock()
 	c.state.ClientInstanceID = clientInstanceID
 	c.state.LeaseSeconds = resp.LeaseSeconds
@@ -85,7 +85,7 @@ func (c *Client) ResumeSession(sessionID uint64, clientInstanceID string) (proto
 
 func (c *Client) Heartbeat() (protocol.HeartbeatResp, error) {
 	resp, err := requestDecode[protocol.HeartbeatResp](c, protocol.ChannelControl, protocol.OpcodeHeartbeatReq, protocol.HeartbeatReq{
-		SessionID:  c.SessionID,
+		SessionID:  c.sessionID(),
 		ClientTime: protocol.NowRFC3339(time.Now()),
 	})
 	c.setHeartbeatResult(err)

@@ -2,26 +2,36 @@ package clientcore
 
 import (
 	"fmt"
+	"io"
+	"time"
 
 	"developer-mount/internal/protocol"
 	"developer-mount/internal/transport"
 )
 
 func (c *Client) request(channel protocol.Channel, opcode protocol.Opcode, reqPayload any, respPayload any) error {
+	c.reqMu.Lock()
+	defer c.reqMu.Unlock()
 	if c.Conn == nil {
-		return fmt.Errorf("client is not connected")
+		return ErrNotConnected
 	}
 	requestID := c.nextReqID.Add(1)
-	header := protocol.Header{Channel: channel, Opcode: opcode, Flags: protocol.FlagRequest, RequestID: requestID, SessionID: c.SessionID}
+	sessionID := c.sessionID()
+	header := protocol.Header{Channel: channel, Opcode: opcode, Flags: protocol.FlagRequest, RequestID: requestID, SessionID: sessionID}
 	frame, err := transport.EncodeFrame(header, reqPayload)
 	if err != nil {
 		return err
 	}
+	timeout := c.RequestTimeout
+	if timeout <= 0 {
+		timeout = defaultRequestTimeout
+	}
+	if err := c.Conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return fmt.Errorf("set request deadline: %w", err)
+	}
+	defer c.Conn.SetDeadline(time.Time{})
 
-	c.reqMu.Lock()
-	defer c.reqMu.Unlock()
-
-	if _, err := c.Conn.Write(frame); err != nil {
+	if err := writeFull(c.Conn, frame); err != nil {
 		return err
 	}
 	respHeader, payload, err := transport.DecodeFrame(c.Conn)
@@ -31,14 +41,43 @@ func (c *Client) request(channel protocol.Channel, opcode protocol.Opcode, reqPa
 	if respHeader.RequestID != requestID {
 		return fmt.Errorf("request id mismatch: want=%d got=%d", requestID, respHeader.RequestID)
 	}
+	if respHeader.Channel != channel {
+		return fmt.Errorf("response channel mismatch: want=%d got=%d", channel, respHeader.Channel)
+	}
+	if respHeader.Flags&protocol.FlagResponse == 0 || respHeader.Flags&protocol.FlagRequest != 0 {
+		return fmt.Errorf("invalid response flags 0x%x", respHeader.Flags)
+	}
+	if respHeader.Flags&protocol.FlagError == 0 && respHeader.Opcode != opcode+1 {
+		return fmt.Errorf("response opcode mismatch: want=%d got=%d", opcode+1, respHeader.Opcode)
+	}
+	if respHeader.Flags&protocol.FlagError != 0 && respHeader.Opcode != protocol.OpcodeErrorResp {
+		return fmt.Errorf("error response opcode mismatch: want=%d got=%d", protocol.OpcodeErrorResp, respHeader.Opcode)
+	}
+	if sessionID != 0 && respHeader.SessionID != sessionID {
+		return fmt.Errorf("response session mismatch: want=%d got=%d", sessionID, respHeader.SessionID)
+	}
 	if respHeader.Flags&protocol.FlagError != 0 {
 		errPayload, decodeErr := transport.DecodePayload[protocol.ErrorResp](payload)
 		if decodeErr != nil {
 			return fmt.Errorf("decode error payload: %w", decodeErr)
 		}
-		return fmt.Errorf("%s: %s", errPayload.Code, errPayload.Message)
+		return &ProtocolError{Code: errPayload.Code, Message: errPayload.Message, Retryable: errPayload.Retryable, Details: errPayload.Details}
 	}
 	return DecodeInto(payload, respPayload)
+}
+
+func writeFull(w io.Writer, data []byte) error {
+	for len(data) > 0 {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
 }
 
 func requestDecode[T any](c *Client, channel protocol.Channel, opcode protocol.Opcode, reqPayload any) (T, error) {
@@ -128,6 +167,20 @@ func DecodeInto(payload []byte, out any) error {
 		}
 		*target = resp
 		return nil
+	case *protocol.CreateDirResp:
+		resp, err := transport.DecodePayload[protocol.CreateDirResp](payload)
+		if err != nil {
+			return err
+		}
+		*target = resp
+		return nil
+	case *protocol.RemoveDirResp:
+		resp, err := transport.DecodePayload[protocol.RemoveDirResp](payload)
+		if err != nil {
+			return err
+		}
+		*target = resp
+		return nil
 	case *protocol.OpenResp:
 		resp, err := transport.DecodePayload[protocol.OpenResp](payload)
 		if err != nil {
@@ -212,6 +265,13 @@ func DecodeInto(payload []byte, out any) error {
 		}
 		*target = resp
 		return nil
+	case *protocol.UnsubscribeResp:
+		resp, err := transport.DecodePayload[protocol.UnsubscribeResp](payload)
+		if err != nil {
+			return err
+		}
+		*target = resp
+		return nil
 	case *protocol.RecoverHandlesResp:
 		resp, err := transport.DecodePayload[protocol.RecoverHandlesResp](payload)
 		if err != nil {
@@ -228,6 +288,13 @@ func DecodeInto(payload []byte, out any) error {
 		return nil
 	case *protocol.ResubscribeResp:
 		resp, err := transport.DecodePayload[protocol.ResubscribeResp](payload)
+		if err != nil {
+			return err
+		}
+		*target = resp
+		return nil
+	case *protocol.RecoverDirCursorsResp:
+		resp, err := transport.DecodePayload[protocol.RecoverDirCursorsResp](payload)
 		if err != nil {
 			return err
 		}

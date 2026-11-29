@@ -35,6 +35,16 @@ func TestNormalizeMountPath(t *testing.T) {
 	}
 }
 
+func TestNormalizeMountPathPreservesSpaces(t *testing.T) {
+	got, err := NormalizeMountPath(`\ leading and trailing .txt `)
+	if err != nil {
+		t.Fatalf("NormalizeMountPath() error = %v", err)
+	}
+	if got != "/ leading and trailing .txt " {
+		t.Fatalf("NormalizeMountPath() = %q, want preserved spaces", got)
+	}
+}
+
 func TestJoinMountPath(t *testing.T) {
 	if got := JoinMountPath(`/src`, `pkg\\main.go`); got != "/src/pkg/main.go" {
 		t.Fatalf("JoinMountPath() = %q, want %q", got, "/src/pkg/main.go")

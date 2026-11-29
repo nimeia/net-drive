@@ -1,0 +1,92 @@
+{
+  "productName": "Developer Mount",
+  "publisher": "PUBLISHER_DISPLAY_NAME",
+  "version": "0.9.0",
+  "availability": {
+    "markets": [
+      "PUBLISHER_MARKETS"
+    ],
+    "discoverability": "Available in Microsoft Store",
+    "pricing": "Free",
+    "freeTrial": "Not applicable",
+    "deviceFamily": [
+      "PC"
+    ]
+  },
+  "package": {
+    "type": "MSI",
+    "architecture": "x64",
+    "url": "https://DOWNLOAD_HOST/developer-mount/0.9.0/DeveloperMount-0.9.0-x64.msi",
+    "silentInstallParameters": "/qn /norestart",
+    "supportedLanguages": [
+      "zh-CN"
+    ],
+    "sha256": "RELEASE_SHA256"
+  },
+  "dependencies": [
+    "Microsoft Edge WebView2 Runtime",
+    "WinFsp 2.1 or later",
+    "A reachable Developer Mount server and valid token"
+  ],
+  "properties": {
+    "category": "Developer tools",
+    "accessesPersonalInformation": true,
+    "dependsOnNonMicrosoftDriversOrNTServices": true,
+    "accessibilityTested": false,
+    "penAndInkSupported": false
+  },
+  "listing": {
+    "language": "zh-CN",
+    "descriptionSource": "docs/store/store-listing.zh-CN.md",
+    "shortDescription": "将远程开发工作区安全挂载为 Windows 盘符，在资源管理器和常用编辑器中直接浏览、编辑并恢复连接。",
+    "whatsNew": "",
+    "appFeatures": [
+      "将远程工作区挂载为 Windows 盘符",
+      "支持浏览、保存、目录操作和工作区监控",
+      "TLS 1.2+ 与令牌认证",
+      "连接、WinFsp、身份和盘符环境检查",
+      "自动重连与会话恢复",
+      "不含认证令牌的诊断导出",
+      "只读挂载选项"
+    ],
+    "minimumSystemRequirements": [
+      "Windows 10 22H2（内部版本 19045）或 Windows 11",
+      "x64 处理器",
+      "Microsoft Edge WebView2 Runtime",
+      "WinFsp 2.1 或更高版本",
+      "可访问的 Developer Mount 服务器、网络连接和有效认证令牌"
+    ],
+    "keywords": [
+      "远程开发",
+      "远程工作区",
+      "文件系统",
+      "网络驱动器",
+      "盘符挂载",
+      "开发工具",
+      "WinFsp"
+    ],
+    "privacyPolicyUrl": "https://github.com/nimeia/net-drive/blob/main/docs/store/privacy-policy.zh-CN.md",
+    "supportUrl": "https://github.com/nimeia/net-drive/issues",
+    "websiteUrl": "https://github.com/nimeia/net-drive",
+    "copyright": "Copyright © 2026 nimeia",
+    "licenseTerms": "Microsoft Standard Application License Terms",
+    "logos": {
+      "boxArt1x1": "assets/branding/store/app-tile-300.png",
+      "posterArt2x3": "assets/branding/store/poster-1440x2160.png"
+    },
+    "screenshots": [
+      "assets/branding/store/screenshots/01-workspace-overview-1600x900.png",
+      "assets/branding/store/screenshots/02-activity-history-1600x900.png",
+      "assets/branding/store/screenshots/03-system-health-1600x900.png",
+      "assets/branding/store/screenshots/04-security-settings-1600x900.png",
+      "assets/branding/store/screenshots/05-guided-connection-1600x900.png"
+    ]
+  },
+  "certification": {
+    "notesSource": "docs/store/certification-notes.md",
+    "ageRatingGuidanceSource": "docs/store/partner-center-field-map.zh-CN.md",
+    "server": "CERTIFICATION_SERVER_HOST:PORT",
+    "workspace": "/certification",
+    "token": "CERTIFICATION_TOKEN"
+  }
+}

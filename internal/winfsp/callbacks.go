@@ -243,3 +243,88 @@ func (c *Callbacks) untrackHandle(handleID uint64) {
 func securityInfoFromDescriptor(d NativeSecurityDescriptor) SecurityInfo {
 	return SecurityInfo{Path: d.Path, Descriptor: d.SDDL, Owner: d.Owner, Group: d.Group, Access: d.Access, ReadOnly: d.ReadOnly, HandleBound: d.HandleBound, Directory: d.Directory, DeleteOnClose: d.DeleteOnClose, CleanupState: d.CleanupState, FlushState: d.FlushState, Source: string(d.Source), Summary: d.Summary()}
 }
+
+func (c *Callbacks) adopt(result adapterpkg.OpenResult, err error) (OpenResult, NTStatus) {
+	if err != nil {
+		return OpenResult{}, mapError(err)
+	}
+	c.trackHandle(result.HandleID, result.Info)
+	return OpenResult{HandleID: result.HandleID, Info: result.Info}, StatusSuccess
+}
+
+func (c *Callbacks) GetHandleInfo(handleID uint64) (FileInfo, NTStatus) {
+	info, err := c.adapter.GetHandleInfo(handleID)
+	if err != nil {
+		return FileInfo{}, mapError(err)
+	}
+	return info, StatusSuccess
+}
+
+func (c *Callbacks) OpenWrite(path string, truncate bool) (OpenResult, NTStatus) {
+	return c.adopt(c.adapter.OpenWrite(path, truncate))
+}
+
+func (c *Callbacks) CreateWritable(path string, overwrite bool) (OpenResult, NTStatus) {
+	return c.adopt(c.adapter.Create(path, overwrite))
+}
+
+func (c *Callbacks) WriteData(handleID uint64, offset int64, data []byte) (mountcore.WriteResult, NTStatus) {
+	result, err := c.adapter.Write(handleID, offset, data)
+	if err != nil {
+		return mountcore.WriteResult{}, mapError(err)
+	}
+	return result, StatusSuccess
+}
+
+func (c *Callbacks) FlushData(handleID uint64) NTStatus {
+	if err := c.adapter.Flush(handleID); err != nil {
+		return mapError(err)
+	}
+	if state, ok := c.lookupHandle(handleID); ok {
+		state.Flushed = true
+		c.updateHandle(handleID, state)
+	}
+	return StatusSuccess
+}
+
+func (c *Callbacks) Truncate(handleID uint64, size int64) (int64, NTStatus) {
+	next, err := c.adapter.Truncate(handleID, size)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	return next, StatusSuccess
+}
+
+func (c *Callbacks) SetDeleteOnCloseData(handleID uint64, enabled bool) NTStatus {
+	if err := c.adapter.SetDeleteOnClose(handleID, enabled); err != nil {
+		return mapError(err)
+	}
+	if state, ok := c.lookupHandle(handleID); ok {
+		state.DeleteOnClose = enabled
+		c.updateHandle(handleID, state)
+	}
+	return StatusSuccess
+}
+
+func (c *Callbacks) RenamePaths(srcPath, dstPath string, replace bool) (FileInfo, NTStatus) {
+	info, err := c.adapter.Rename(srcPath, dstPath, replace)
+	if err != nil {
+		return FileInfo{}, mapError(err)
+	}
+	return info, StatusSuccess
+}
+
+func (c *Callbacks) CreateDirectory(path string) (FileInfo, NTStatus) {
+	info, err := c.adapter.CreateDirectory(path)
+	if err != nil {
+		return FileInfo{}, mapError(err)
+	}
+	return info, StatusSuccess
+}
+
+func (c *Callbacks) RemoveDirectory(path string) NTStatus {
+	if err := c.adapter.RemoveDirectory(path); err != nil {
+		return mapError(err)
+	}
+	return StatusSuccess
+}

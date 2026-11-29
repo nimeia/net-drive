@@ -34,6 +34,36 @@ BenchmarkEncodeDecodeFrame-12          18000        1200 ns/op        32 B/op   
 	}
 }
 
+func TestThresholdZeroAndGOOSOverride(t *testing.T) {
+	thresholds, err := LoadThresholds(strings.NewReader(`{
+		"BenchmarkZero": {
+			"max_allocs_per_op": 0,
+			"max_ns_per_op": 10,
+			"goos": {"windows": {"max_ns_per_op": 20}}
+		}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := map[string]Result{
+		"BenchmarkZero": {
+			Name:        "BenchmarkZero",
+			NsPerOp:     15,
+			AllocsPerOp: 1,
+			HasNsPerOp:  true,
+			HasAllocs:   true,
+		},
+	}
+	_, linuxViolations := EvaluateForGOOS(results, thresholds, "linux")
+	if len(linuxViolations) != 2 {
+		t.Fatalf("linux violations = %+v", linuxViolations)
+	}
+	_, windowsViolations := EvaluateForGOOS(results, thresholds, "windows")
+	if len(windowsViolations) != 1 || windowsViolations[0].Metric != "allocs/op" {
+		t.Fatalf("windows violations = %+v", windowsViolations)
+	}
+}
+
 func TestFormatReport(t *testing.T) {
 	report := FormatReport([]string{"BenchmarkMissing"}, []Violation{{Name: "BenchmarkHot", Metric: "ns/op", Got: 12, Limit: 10}})
 	if !strings.Contains(report, "missing benchmarks") || !strings.Contains(report, "BenchmarkHot ns/op") {

@@ -58,6 +58,25 @@ func (c *Client) CloseDir(dirCursorID uint64) (protocol.CloseDirResp, error) {
 	return resp, nil
 }
 
+func (c *Client) CreateDirectory(parentNodeID uint64, name string) (protocol.CreateDirResp, error) {
+	resp, err := requestDecode[protocol.CreateDirResp](c, protocol.ChannelMetadata, protocol.OpcodeCreateDirReq, protocol.CreateDirReq{
+		ParentNodeID: parentNodeID,
+		Name:         name,
+	})
+	if err != nil {
+		return protocol.CreateDirResp{}, err
+	}
+	c.trackNodeIDs(parentNodeID, resp.Entry.NodeID)
+	return resp, nil
+}
+
+func (c *Client) RemoveDirectory(parentNodeID uint64, name string) (protocol.RemoveDirResp, error) {
+	return requestDecode[protocol.RemoveDirResp](c, protocol.ChannelMetadata, protocol.OpcodeRemoveDirReq, protocol.RemoveDirReq{
+		ParentNodeID: parentNodeID,
+		Name:         name,
+	})
+}
+
 func (c *Client) Rename(srcParentNodeID uint64, srcName string, dstParentNodeID uint64, dstName string, replace bool) (protocol.RenameResp, error) {
 	resp, err := requestDecode[protocol.RenameResp](c, protocol.ChannelMetadata, protocol.OpcodeRenameReq, protocol.RenameReq{
 		SrcParentNodeID: srcParentNodeID,

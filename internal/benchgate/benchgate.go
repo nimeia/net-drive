@@ -6,15 +6,52 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 )
 
 type Threshold struct {
-	MaxNsPerOp     float64 `json:"max_ns_per_op"`
-	MaxBytesPerOp  float64 `json:"max_bytes_per_op,omitempty"`
-	MaxAllocsPerOp float64 `json:"max_allocs_per_op,omitempty"`
+	MaxNsPerOp     float64                      `json:"-"`
+	MaxBytesPerOp  float64                      `json:"-"`
+	MaxAllocsPerOp float64                      `json:"-"`
+	GOOSOverrides  map[string]ThresholdOverride `json:"-"`
+	hasNsPerOp     bool
+	hasBytesPerOp  bool
+	hasAllocsPerOp bool
+}
+
+type ThresholdOverride struct {
+	MaxNsPerOp     *float64 `json:"max_ns_per_op,omitempty"`
+	MaxBytesPerOp  *float64 `json:"max_bytes_per_op,omitempty"`
+	MaxAllocsPerOp *float64 `json:"max_allocs_per_op,omitempty"`
+}
+
+func (t *Threshold) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		MaxNsPerOp     *float64                     `json:"max_ns_per_op"`
+		MaxBytesPerOp  *float64                     `json:"max_bytes_per_op"`
+		MaxAllocsPerOp *float64                     `json:"max_allocs_per_op"`
+		GOOSOverrides  map[string]ThresholdOverride `json:"goos"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.MaxNsPerOp != nil {
+		t.MaxNsPerOp = *raw.MaxNsPerOp
+		t.hasNsPerOp = true
+	}
+	if raw.MaxBytesPerOp != nil {
+		t.MaxBytesPerOp = *raw.MaxBytesPerOp
+		t.hasBytesPerOp = true
+	}
+	if raw.MaxAllocsPerOp != nil {
+		t.MaxAllocsPerOp = *raw.MaxAllocsPerOp
+		t.hasAllocsPerOp = true
+	}
+	t.GOOSOverrides = raw.GOOSOverrides
+	return nil
 }
 
 type Result struct {
@@ -87,21 +124,26 @@ func ParseOutput(r io.Reader) (map[string]Result, error) {
 }
 
 func Evaluate(results map[string]Result, thresholds map[string]Threshold) ([]string, []Violation) {
+	return EvaluateForGOOS(results, thresholds, runtime.GOOS)
+}
+
+func EvaluateForGOOS(results map[string]Result, thresholds map[string]Threshold, goos string) ([]string, []Violation) {
 	missing := make([]string, 0)
 	violations := make([]Violation, 0)
 	for name, limit := range thresholds {
+		limit = limit.forGOOS(goos)
 		res, ok := results[name]
 		if !ok {
 			missing = append(missing, name)
 			continue
 		}
-		if limit.MaxNsPerOp > 0 && res.NsPerOp > limit.MaxNsPerOp {
+		if (limit.hasNsPerOp || limit.MaxNsPerOp > 0) && res.NsPerOp > limit.MaxNsPerOp {
 			violations = append(violations, Violation{Name: name, Metric: "ns/op", Got: res.NsPerOp, Limit: limit.MaxNsPerOp})
 		}
-		if limit.MaxBytesPerOp > 0 && res.HasBytesPerOp && res.BytesPerOp > limit.MaxBytesPerOp {
+		if (limit.hasBytesPerOp || limit.MaxBytesPerOp > 0) && res.HasBytesPerOp && res.BytesPerOp > limit.MaxBytesPerOp {
 			violations = append(violations, Violation{Name: name, Metric: "B/op", Got: res.BytesPerOp, Limit: limit.MaxBytesPerOp})
 		}
-		if limit.MaxAllocsPerOp > 0 && res.HasAllocs && res.AllocsPerOp > limit.MaxAllocsPerOp {
+		if (limit.hasAllocsPerOp || limit.MaxAllocsPerOp > 0) && res.HasAllocs && res.AllocsPerOp > limit.MaxAllocsPerOp {
 			violations = append(violations, Violation{Name: name, Metric: "allocs/op", Got: res.AllocsPerOp, Limit: limit.MaxAllocsPerOp})
 		}
 	}
@@ -113,6 +155,26 @@ func Evaluate(results map[string]Result, thresholds map[string]Threshold) ([]str
 		return violations[i].Name < violations[j].Name
 	})
 	return missing, violations
+}
+
+func (t Threshold) forGOOS(goos string) Threshold {
+	override, ok := t.GOOSOverrides[goos]
+	if !ok {
+		return t
+	}
+	if override.MaxNsPerOp != nil {
+		t.MaxNsPerOp = *override.MaxNsPerOp
+		t.hasNsPerOp = true
+	}
+	if override.MaxBytesPerOp != nil {
+		t.MaxBytesPerOp = *override.MaxBytesPerOp
+		t.hasBytesPerOp = true
+	}
+	if override.MaxAllocsPerOp != nil {
+		t.MaxAllocsPerOp = *override.MaxAllocsPerOp
+		t.hasAllocsPerOp = true
+	}
+	return t
 }
 
 func FormatReport(missing []string, violations []Violation) string {

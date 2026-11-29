@@ -19,6 +19,7 @@ func runPipeServer(t *testing.T, serverConn net.Conn, fn func(net.Conn)) {
 
 func writePipeResponse(t *testing.T, conn net.Conn, header protocol.Header, payload any) {
 	t.Helper()
+	header.Flags |= protocol.FlagResponse
 	frame, err := transport.EncodeFrame(header, payload)
 	if err != nil {
 		t.Fatalf("EncodeFrame() error = %v", err)
@@ -96,7 +97,7 @@ func TestClientRequestErrorAndMismatchPaths(t *testing.T) {
 			}
 			writePipeResponse(t, conn, protocol.Header{
 				Channel:   protocol.ChannelControl,
-				Opcode:    protocol.OpcodeAuthResp,
+				Opcode:    protocol.OpcodeErrorResp,
 				Flags:     protocol.FlagError,
 				RequestID: header.RequestID,
 			}, protocol.ErrorResp{Code: protocol.ErrAuthRequired, Message: "authentication required"})
@@ -149,7 +150,7 @@ func TestClientRequestErrorAndMismatchPaths(t *testing.T) {
 			}
 			writePipeResponse(t, conn, protocol.Header{
 				Channel:   protocol.ChannelControl,
-				Opcode:    protocol.OpcodeAuthResp,
+				Opcode:    protocol.OpcodeErrorResp,
 				Flags:     protocol.FlagError,
 				RequestID: header.RequestID,
 			}, "not-an-error-object")
@@ -216,9 +217,10 @@ func TestClientSessionTrackingOnCreateAndResume(t *testing.T) {
 			}
 			writePipeResponse(t, conn, protocol.Header{
 				Channel:   protocol.ChannelControl,
-				Opcode:    protocol.OpcodeResumeSessionResp,
+				Opcode:    protocol.OpcodeErrorResp,
 				Flags:     protocol.FlagError,
 				RequestID: header.RequestID,
+				SessionID: header.SessionID,
 			}, protocol.ErrorResp{Code: protocol.ErrSessionExpired, Message: "session expired"})
 		})
 

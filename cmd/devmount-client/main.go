@@ -4,16 +4,30 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"os"
 
 	"developer-mount/internal/client"
 )
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:17890", "server address")
-	token := flag.String("token", "devmount-dev-token", "authentication token")
+	token := flag.String("token", os.Getenv("DEVMOUNT_AUTH_TOKEN"), "authentication token (or set DEVMOUNT_AUTH_TOKEN)")
+	tlsCA := flag.String("tls-ca", "", "optional PEM CA bundle for TLS")
+	tlsServerName := flag.String("tls-server-name", "", "TLS server name override")
+	tlsInsecure := flag.Bool("tls-insecure-skip-verify", false, "skip TLS certificate verification (development only)")
 	flag.Parse()
+	if *token == "" {
+		log.Fatal("authentication token is required; use -token or DEVMOUNT_AUTH_TOKEN")
+	}
 
 	c := client.New(*addr)
+	if *tlsCA != "" || *tlsServerName != "" || *tlsInsecure {
+		tlsConfig, err := client.LoadTLSConfig(*tlsCA, *tlsServerName, *tlsInsecure)
+		if err != nil {
+			log.Fatal(err)
+		}
+		c.TLSConfig = tlsConfig
+	}
 	if err := c.Connect(); err != nil {
 		log.Fatal(err)
 	}
@@ -53,6 +67,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer c.CloseDir(dirResp.DirCursorID)
 	listResp, err := c.ReadDir(dirResp.DirCursorID, 0, 16)
 	if err != nil {
 		log.Fatal(err)

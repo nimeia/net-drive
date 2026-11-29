@@ -406,3 +406,25 @@
 - [x] `internal/winclientgui` 文案与入口固定为 Support Console
 - [x] 更新 README / Task / 打包脚本 / 设计文档
 
+## Local workspace — 可写挂载、加固与桌面界面
+
+这些条目来自合并前的本地工作区，和上面的远程 Iter 16–50 并行存在。
+
+- [x] 绑定连接、session、handle、cursor 与 watch 所有权
+- [x] 加固 token、路径、symlink、帧大小与请求上限
+- [x] 修复 Windows case-insensitive、share、atomic replace 与 handle 并发语义
+- [x] 实现客户端 heartbeat / reconnect / recovery / watch cache invalidation
+- [x] 接入真实 Cgofuse FileSystemHost 与可写文件回调
+- [x] 补齐目录创建/删除及非空目录错误语义
+- [x] 检测工作区外部变更并写入 journal
+- [x] 增加 TLS、真实健康检查、运行指标与请求审计
+- [x] 增加 Linux/Windows CI、benchmark gate 与 checksummed package
+- [x] 补齐 TLS、外部 watch、目录写、二进制及审计集成测试
+- [x] 在已安装 WinFsp 的 Windows 主机完成真实盘符 smoke（Z: 挂载、目录枚举、README 读取与进程退出卸载）
+- [x] 基于选定视觉稿建立深色桌面界面，左侧导航为 68px 图标轨道
+- [x] 实现工作区、活动、诊断、设置与四步添加工作区流程
+- [x] 实现挂载、卸载、资源管理器打开、诊断导出与偏好持久化绑定
+- [x] 接入 Wails/WebView2 原生无边框 Windows 窗口与窗口控制
+- [x] 修复 WinFsp 默认 VolumePrefix 导致的 STATUS_INVALID_PARAMETER
+- [x] 在本机完成 WebView2 原生窗口启动与真实 WinFsp 盘符挂载验证
+

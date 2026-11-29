@@ -3,6 +3,8 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"os"
 	"strings"
 	"testing"
 )
@@ -14,6 +16,22 @@ func TestAuditLoggerNilAndCloseNoop(t *testing.T) {
 	}
 	if err := logger.Close(); err != nil {
 		t.Fatalf("nil logger Close() error = %v", err)
+	}
+}
+
+func TestAuditLoggerCloseIsIdempotentAndRejectsFurtherWrites(t *testing.T) {
+	logger, err := NewAuditLogger(t.TempDir() + "/audit.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := logger.Close(); err != nil {
+		t.Fatalf("second Close() error = %v", err)
+	}
+	if err := logger.Log(AuditRecord{Category: "late"}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Log(after close) error = %v", err)
 	}
 }
 

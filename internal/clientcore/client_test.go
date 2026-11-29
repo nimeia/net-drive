@@ -19,6 +19,7 @@ func runPipeServer(t *testing.T, serverConn net.Conn, fn func(net.Conn)) {
 
 func writePipeResponse(t *testing.T, conn net.Conn, header protocol.Header, payload any) {
 	t.Helper()
+	header.Flags |= protocol.FlagResponse
 	frame, err := transport.EncodeFrame(header, payload)
 	if err != nil {
 		t.Fatalf("EncodeFrame() error = %v", err)
@@ -96,7 +97,7 @@ func TestClientRequestErrorAndMismatchPaths(t *testing.T) {
 			}
 			writePipeResponse(t, conn, protocol.Header{
 				Channel:   protocol.ChannelControl,
-				Opcode:    protocol.OpcodeAuthResp,
+				Opcode:    protocol.OpcodeErrorResp,
 				Flags:     protocol.FlagError,
 				RequestID: header.RequestID,
 			}, protocol.ErrorResp{Code: protocol.ErrAuthRequired, Message: "authentication required"})
@@ -149,7 +150,7 @@ func TestClientRequestErrorAndMismatchPaths(t *testing.T) {
 			}
 			writePipeResponse(t, conn, protocol.Header{
 				Channel:   protocol.ChannelControl,
-				Opcode:    protocol.OpcodeAuthResp,
+				Opcode:    protocol.OpcodeErrorResp,
 				Flags:     protocol.FlagError,
 				RequestID: header.RequestID,
 			}, "not-an-error-object")
@@ -220,9 +221,10 @@ func TestClientSessionTrackingOnCreateAndResume(t *testing.T) {
 			}
 			writePipeResponse(t, conn, protocol.Header{
 				Channel:   protocol.ChannelControl,
-				Opcode:    protocol.OpcodeResumeSessionResp,
+				Opcode:    protocol.OpcodeErrorResp,
 				Flags:     protocol.FlagError,
 				RequestID: header.RequestID,
+				SessionID: header.SessionID,
 			}, protocol.ErrorResp{Code: protocol.ErrSessionExpired, Message: "session expired"})
 		})
 
@@ -255,8 +257,38 @@ func TestRecoverySnapshotTracksHandlesWatchesAndNodes(t *testing.T) {
 	if len(snap.Watches) != 1 || snap.Watches[0].PreviousWatchID != 20 || snap.Watches[0].AfterSeq != 9 {
 		t.Fatalf("SnapshotRecoveryState().Watches = %+v", snap.Watches)
 	}
+	if len(snap.DirCursors) != 1 || snap.DirCursors[0].PreviousDirCursorID != 30 || snap.DirCursors[0].NodeID != 3 {
+		t.Fatalf("SnapshotRecoveryState().DirCursors = %+v", snap.DirCursors)
+	}
 	if got, want := snap.NodeIDs, []uint64{1, 3, 7}; len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 		t.Fatalf("SnapshotRecoveryState().NodeIDs = %v, want %v", got, want)
+	}
+}
+
+func TestRecoverySnapshotUsesAckedWatchSequence(t *testing.T) {
+	cli := New("pipe")
+	cli.updateWatch(TrackedWatch{WatchID: 20, NodeID: 3, Recursive: true, LastAckedSeq: 5, LastSeenSeq: 9})
+	snapshot := cli.SnapshotRecoveryState()
+	if len(snapshot.Watches) != 1 || snapshot.Watches[0].AfterSeq != 5 {
+		t.Fatalf("recovery watch = %+v, want durable ack sequence 5", snapshot.Watches)
+	}
+}
+
+func TestRecoveryAppliesRequestMetadataToFreshClient(t *testing.T) {
+	cli := New("pipe")
+	handleSpecs := []protocol.RecoverHandleSpec{{PreviousHandleID: 10, NodeID: 7, Writable: true, DeleteOnClose: true}}
+	cli.applyRecoveredHandlesWithSpecs([]protocol.RecoverHandleResult{{PreviousHandleID: 10, HandleID: 100, NodeID: 7, Size: 42}}, handleSpecs)
+	watchSpecs := []protocol.ResubscribeSpec{{PreviousWatchID: 20, NodeID: 3, Recursive: true, AfterSeq: 9}}
+	cli.applyResubscribedWatchesWithSpecs([]protocol.ResubscribeResult{{PreviousWatchID: 20, WatchID: 200, StartSeq: 9, AckedSeq: 9}}, watchSpecs)
+
+	state := cli.SnapshotState()
+	handle := state.TrackedHandles[100]
+	if !handle.Writable || !handle.DeleteOnClose || handle.NodeID != 7 {
+		t.Fatalf("recovered handle = %+v, want writable delete-on-close node 7", handle)
+	}
+	watch := state.TrackedWatches[200]
+	if watch.NodeID != 3 || !watch.Recursive || watch.LastAckedSeq != 9 {
+		t.Fatalf("resubscribed watch = %+v, want recursive node 3 at seq 9", watch)
 	}
 }
 
@@ -327,6 +359,25 @@ func TestCloseDirRemovesTrackedCursor(t *testing.T) {
 	state := cli.SnapshotState()
 	if _, ok := state.TrackedDirCursors[30]; ok {
 		t.Fatalf("tracked dir cursor still present: %+v", state.TrackedDirCursors)
+	}
+}
+
+func TestApplyRevalidatedNodesRemovesMissingEntries(t *testing.T) {
+	cli := New("pipe")
+	cli.trackNodeIDs(7, 8)
+	cli.applyRevalidatedNodes([]protocol.RevalidateEntry{
+		{NodeID: 7, Exists: false},
+		{NodeID: 8, Exists: true, Entry: protocol.NodeInfo{NodeID: 8, ParentNodeID: 3}},
+	})
+	state := cli.SnapshotState()
+	if _, ok := state.TrackedNodes[7]; ok {
+		t.Fatal("missing node remained tracked")
+	}
+	if _, ok := state.TrackedNodes[8]; !ok {
+		t.Fatal("existing node was removed")
+	}
+	if _, ok := state.TrackedNodes[3]; !ok {
+		t.Fatal("revalidated parent node was not tracked")
 	}
 }
 

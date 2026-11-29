@@ -14,6 +14,8 @@ import (
 	"developer-mount/internal/transport"
 )
 
+const testAuthToken = "integration-test-token"
+
 type negativeClock struct {
 	now time.Time
 }
@@ -30,6 +32,7 @@ func startNegativeServer(t *testing.T, root string, retention int, now time.Time
 		t.Fatalf("Listen() error = %v", err)
 	}
 	srv := server.New(ln.Addr().String())
+	srv.AuthToken = testAuthToken
 	srv.RootPath = root
 	srv.JournalRetention = retention
 	srv.Now = clock.Now
@@ -93,7 +96,7 @@ func connectAuthedSessionClient(t *testing.T, addr, instanceID string) *client.C
 	if _, err := cli.Hello(); err != nil {
 		t.Fatalf("Hello() error = %v", err)
 	}
-	if _, err := cli.Auth("devmount-dev-token"); err != nil {
+	if _, err := cli.Auth(testAuthToken); err != nil {
 		t.Fatalf("Auth() error = %v", err)
 	}
 	if _, err := cli.CreateSession(instanceID, 30); err != nil {
@@ -110,7 +113,7 @@ func TestControlPlaneNegativeHandshakeMatrix(t *testing.T) {
 		conn := newRawConn(t, addr)
 		writeRawRequest(t, conn, protocol.Header{Channel: protocol.ChannelControl, Opcode: protocol.OpcodeAuthReq, RequestID: 1}, protocol.AuthReq{
 			Scheme: "dev-token",
-			Token:  "devmount-dev-token",
+			Token:  testAuthToken,
 		})
 		resp := readErrorResponse(t, conn, protocol.ErrInvalidRequest)
 		if !strings.Contains(resp.Message, "hello required") {
@@ -177,7 +180,7 @@ func TestSessionGatingAndProtocolErrorMapping(t *testing.T) {
 		if _, err := cli.Hello(); err != nil {
 			t.Fatalf("Hello() error = %v", err)
 		}
-		if _, err := cli.Auth("devmount-dev-token"); err != nil {
+		if _, err := cli.Auth(testAuthToken); err != nil {
 			t.Fatalf("Auth() error = %v", err)
 		}
 		if _, err := cli.GetAttr(cli.RootNodeID); err == nil || !strings.Contains(err.Error(), string(protocol.ErrSessionNotFound)) {
@@ -234,4 +237,63 @@ func TestSessionGatingAndProtocolErrorMapping(t *testing.T) {
 			t.Fatalf("Create(existing) error = %v, want %s", err, protocol.ErrAlreadyExists)
 		}
 	})
+}
+
+func TestSessionAndObjectIsolation(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "secret.txt"), []byte("secret"), 0o644); err != nil {
+		t.Fatalf("WriteFile(secret.txt) error = %v", err)
+	}
+	addr, _ := startNegativeServer(t, root, 64, time.Now())
+	owner := connectAuthedSessionClient(t, addr, "owner")
+	other := connectAuthedSessionClient(t, addr, "other")
+
+	node, err := owner.Lookup(owner.RootNodeID, "secret.txt")
+	if err != nil {
+		t.Fatalf("owner Lookup(secret.txt) error = %v", err)
+	}
+	handle, err := owner.OpenRead(node.Entry.NodeID)
+	if err != nil {
+		t.Fatalf("owner OpenRead(secret.txt) error = %v", err)
+	}
+
+	intruder := client.New(addr)
+	if err := intruder.Connect(); err != nil {
+		t.Fatalf("intruder Connect() error = %v", err)
+	}
+	defer intruder.Close()
+	intruder.SessionID = owner.SessionID
+	if _, err := intruder.GetAttr(owner.RootNodeID); err == nil || !strings.Contains(err.Error(), string(protocol.ErrAuthRequired)) {
+		t.Fatalf("unauthenticated session reuse error = %v, want %s", err, protocol.ErrAuthRequired)
+	}
+
+	if _, err := other.Read(handle.HandleID, 0, 64); err == nil || !strings.Contains(err.Error(), string(protocol.ErrAccessDenied)) {
+		t.Fatalf("cross-session Read() error = %v, want %s", err, protocol.ErrAccessDenied)
+	}
+
+	cursor, err := owner.OpenDir(owner.RootNodeID)
+	if err != nil {
+		t.Fatalf("owner OpenDir(root) error = %v", err)
+	}
+	if _, err := other.ReadDir(cursor.DirCursorID, 0, 16); err == nil || !strings.Contains(err.Error(), string(protocol.ErrAccessDenied)) {
+		t.Fatalf("cross-session ReadDir() error = %v, want %s", err, protocol.ErrAccessDenied)
+	}
+
+	watch, err := owner.Subscribe(owner.RootNodeID, true)
+	if err != nil {
+		t.Fatalf("owner Subscribe(root) error = %v", err)
+	}
+	if _, err := other.PollEvents(watch.WatchID, watch.StartSeq, 16); err == nil || !strings.Contains(err.Error(), string(protocol.ErrAccessDenied)) {
+		t.Fatalf("cross-session PollEvents() error = %v, want %s", err, protocol.ErrAccessDenied)
+	}
+
+	if _, err := owner.CloseHandle(handle.HandleID); err != nil {
+		t.Fatalf("owner CloseHandle() error = %v", err)
+	}
+	if _, err := owner.CloseDir(cursor.DirCursorID); err != nil {
+		t.Fatalf("owner CloseDir() error = %v", err)
+	}
+	if _, err := owner.Unsubscribe(watch.WatchID); err != nil {
+		t.Fatalf("owner Unsubscribe() error = %v", err)
+	}
 }

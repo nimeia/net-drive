@@ -215,7 +215,7 @@ func newNativeFileSystem(dllPath string, config HostConfig, callbacks *Callbacks
 			msg += fmt.Sprintf(" (WinFsp rejected the create parameters; volume params or interface layout may be invalid, mount=%q)", winfspMountPointForAPI(config.MountPoint))
 		}
 		nativeTraceError("native.create.failed", msg, map[string]string{"mount_point": config.MountPoint, "ntstatus": fmt.Sprintf("0x%08x", uint32(status)), "status_name": StatusName(NTStatus(status))})
-		return nil, fmt.Errorf(msg)
+		return nil, fmt.Errorf("%s", msg)
 	}
 	handle.fs = fs
 	nativeTraceInfo("native.create.ready", "created WinFsp file system", map[string]string{"mount_point": config.MountPoint})
@@ -268,7 +268,7 @@ func (h *nativeMountHandle) Start() error {
 			}
 		}
 		nativeTraceError("native.start.set_mount_point_failed", "FspFileSystemSetMountPoint failed", map[string]string{"mount_point": h.config.MountPoint, "ntstatus": fmt.Sprintf("0x%08x", uint32(status)), "status_name": StatusName(NTStatus(status)), "error": msg})
-		return fmt.Errorf(msg)
+		return fmt.Errorf("%s", msg)
 	}
 	status, _, _ = h.bindings.startDispatcher.Call(h.fs, 0)
 	if NTStatus(status) != StatusSuccess {

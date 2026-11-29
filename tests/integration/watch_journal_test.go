@@ -19,6 +19,7 @@ func newConnectedClient(t *testing.T, root string, retention int) *client.Client
 		t.Fatalf("Listen() error = %v", err)
 	}
 	srv := server.New(ln.Addr().String())
+	srv.AuthToken = testAuthToken
 	srv.RootPath = root
 	srv.JournalRetention = retention
 	go func() { _ = srv.Serve(ln) }()
@@ -32,7 +33,7 @@ func newConnectedClient(t *testing.T, root string, retention int) *client.Client
 	if _, err := cli.Hello(); err != nil {
 		t.Fatalf("Hello() error = %v", err)
 	}
-	if _, err := cli.Auth("devmount-dev-token"); err != nil {
+	if _, err := cli.Auth(testAuthToken); err != nil {
 		t.Fatalf("Auth() error = %v", err)
 	}
 	if _, err := cli.CreateSession("watch-client", 30); err != nil {

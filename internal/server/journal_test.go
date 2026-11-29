@@ -126,3 +126,36 @@ func TestJournalResubscribeUnknownPreviousWatchUsesExplicitNode(t *testing.T) {
 		t.Fatalf("start/acked = %d/%d, want 5/5", results[0].StartSeq, results[0].AckedSeq)
 	}
 }
+
+func TestJournalResubscribeIsIdempotentAndReplacesOldWatch(t *testing.T) {
+	root := t.TempDir()
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := newJournalBroker(backend, time.Now, 16)
+	const sessionID = 42
+	oldWatchID, startSeq, err := j.SubscribeForSession(sessionID, backend.RootNodeID(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := protocol.ResubscribeSpec{PreviousWatchID: oldWatchID, NodeID: backend.RootNodeID(), Recursive: true, AfterSeq: startSeq}
+	first, err := j.ResubscribeForSession(sessionID, []protocol.ResubscribeSpec{spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := j.ResubscribeForSession(sessionID, []protocol.ResubscribeSpec{spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 1 || len(second) != 1 || first[0].WatchID != second[0].WatchID {
+		t.Fatalf("resubscribe results first=%+v second=%+v", first, second)
+	}
+	_, watchCount := j.Counts()
+	if watchCount != 1 {
+		t.Fatalf("watch count = %d, want 1", watchCount)
+	}
+	if _, err := j.PollForSession(sessionID, oldWatchID, 0, 1); err == nil {
+		t.Fatal("old watch still exists after resubscribe")
+	}
+}

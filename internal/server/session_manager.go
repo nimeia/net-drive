@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"sync/atomic"
 	"time"
 )
@@ -12,6 +14,7 @@ type Session struct {
 	LeaseSeconds     uint32
 	ExpiresAt        time.Time
 	State            string
+	Cleaned          bool
 }
 
 type SessionManager struct {
@@ -27,7 +30,9 @@ func NewSessionManager() *SessionManager {
 }
 
 func (m *SessionManager) Create(principalID, clientInstanceID string, leaseSeconds uint32, now time.Time) Session {
-	id := m.nextID.Add(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := m.newSessionIDLocked()
 	s := Session{
 		ID:               id,
 		PrincipalID:      principalID,
@@ -36,10 +41,28 @@ func (m *SessionManager) Create(principalID, clientInstanceID string, leaseSecon
 		ExpiresAt:        now.Add(time.Duration(leaseSeconds) * time.Second),
 		State:            "active",
 	}
-	m.mu.Lock()
 	m.sessions[id] = s
-	m.mu.Unlock()
 	return s
+}
+
+func (m *SessionManager) newSessionIDLocked() uint64 {
+	for range 8 {
+		var raw [8]byte
+		if _, err := rand.Read(raw[:]); err == nil {
+			id := binary.BigEndian.Uint64(raw[:])
+			if id != 0 {
+				if _, exists := m.sessions[id]; !exists {
+					return id
+				}
+			}
+		}
+	}
+	for {
+		id := m.nextID.Add(1)
+		if _, exists := m.sessions[id]; !exists {
+			return id
+		}
+	}
 }
 
 func (m *SessionManager) Heartbeat(id uint64, now time.Time) (Session, bool, bool) {
@@ -56,6 +79,7 @@ func (m *SessionManager) Heartbeat(id uint64, now time.Time) (Session, bool, boo
 	}
 	s.ExpiresAt = now.Add(time.Duration(s.LeaseSeconds) * time.Second)
 	s.State = "active"
+	s.Cleaned = false
 	m.sessions[id] = s
 	return s, true, true
 }
@@ -90,6 +114,40 @@ func (m *SessionManager) Resume(id uint64, clientInstanceID string, now time.Tim
 	}
 	s.ExpiresAt = now.Add(time.Duration(s.LeaseSeconds) * time.Second)
 	s.State = "active"
+	s.Cleaned = false
 	m.sessions[id] = s
 	return s, true, true, true
+}
+
+func (m *SessionManager) MarkExpiredForCleanup(now time.Time) []uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	expired := make([]uint64, 0)
+	for id, session := range m.sessions {
+		if session.State == "active" && !now.Before(session.ExpiresAt) {
+			session.State = "expired"
+		}
+		if session.State == "expired" && !session.Cleaned {
+			session.Cleaned = true
+			expired = append(expired, id)
+		}
+		if session.State == "expired" && now.Sub(session.ExpiresAt) > time.Hour {
+			delete(m.sessions, id)
+			continue
+		}
+		m.sessions[id] = session
+	}
+	return expired
+}
+
+func (m *SessionManager) Counts() (total, active int) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	total = len(m.sessions)
+	for _, session := range m.sessions {
+		if session.State == "active" {
+			active++
+		}
+	}
+	return total, active
 }

@@ -356,3 +356,15 @@ This wrapper uses the existing stress/soak scripts and then renders a unified ma
 \n
 
 Windows GUI 现已按方案 B 拆出双入口：`devmount-client-win32.exe` 作为最终用户入口，`devmount-support-console.exe` 保留测试/支持 GUI。
+
+## Local desktop product
+
+The local workspace also contains a Cgofuse writable mount host and a Wails/WebView2 desktop app.
+
+- Go 1.26.5 or newer, plus Node.js, is required for the desktop build.
+- `.\scripts\build.ps1` produces `dist\DeveloperMount.exe` together with the server, client, WinFsp host, Win32 user client, and support console.
+- `.\dist\DeveloperMount.exe` uses the installed WebView2 Runtime and the Go/WinFsp mount implementation.
+- Optional TLS uses `-tls-ca`, `-tls-server-name`, and the development-only `-tls-insecure-skip-verify`.
+- An empty `-host-backend` mounts through Cgofuse. `dispatcher-v1` keeps the remote dispatcher host path.
+- Store packaging remains `.\scripts\build-store.ps1`.
+

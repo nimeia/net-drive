@@ -1,1 +1,12 @@
-{ "addr": "127.0.0.1:17890", "root_path": ".", "auth_token": "devmount-dev-token", "journal_retention": 256, "status_addr": "127.0.0.1:17891", "audit_log_path": "./devmount-audit.jsonl" }
+{
+  "addr": "127.0.0.1:17890",
+  "root_path": ".",
+  "auth_token_env": "DEVMOUNT_AUTH_TOKEN",
+  "journal_retention": 256,
+  "status_addr": "127.0.0.1:17891",
+  "audit_log_path": "./devmount-audit.jsonl",
+  "watch_enabled": true,
+  "watch_interval_ms": 1000,
+  "watch_max_entries": 50000,
+  "max_connections": 256
+}

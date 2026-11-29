@@ -27,6 +27,7 @@ func TestControlPlaneHandshakeAndSession(t *testing.T) {
 	defer ln.Close()
 
 	srv := server.New(ln.Addr().String())
+	srv.AuthToken = testAuthToken
 	srv.RootPath = root
 	fixedNow := time.Date(2026, 3, 14, 12, 0, 0, 0, time.UTC)
 	srv.Now = func() time.Time { return fixedNow }
@@ -43,7 +44,7 @@ func TestControlPlaneHandshakeAndSession(t *testing.T) {
 	if _, err := cli.Hello(); err != nil {
 		t.Fatalf("Hello() error = %v", err)
 	}
-	if authResp, err := cli.Auth("devmount-dev-token"); err != nil || !authResp.Authenticated {
+	if authResp, err := cli.Auth(testAuthToken); err != nil || !authResp.Authenticated {
 		t.Fatalf("Auth() error=%v authenticated=%v", err, authResp.Authenticated)
 	}
 	if sessionResp, err := cli.CreateSession("client-1", 30); err != nil || sessionResp.SessionID == 0 {
@@ -204,5 +205,33 @@ func TestControlPlaneHandshakeAndSession(t *testing.T) {
 	}
 	if _, err := cli.Lookup(cli.RootNodeID, "delete-me.tmp"); err == nil {
 		t.Fatalf("expected delete-on-close file lookup to fail")
+	}
+
+	dirCreate, err := cli.CreateDirectory(cli.RootNodeID, "generated")
+	if err != nil {
+		t.Fatalf("CreateDirectory() error = %v", err)
+	}
+	childCreate, err := cli.Create(dirCreate.Entry.NodeID, "child.txt", false)
+	if err != nil {
+		t.Fatalf("Create(directory child) error = %v", err)
+	}
+	if _, err := cli.CloseHandle(childCreate.HandleID); err != nil {
+		t.Fatalf("CloseHandle(directory child) error = %v", err)
+	}
+	if _, err := cli.RemoveDirectory(cli.RootNodeID, "generated"); err == nil {
+		t.Fatal("RemoveDirectory(non-empty) succeeded, want error")
+	}
+	childOpen, err := cli.OpenWrite(childCreate.Entry.NodeID, false)
+	if err != nil {
+		t.Fatalf("OpenWrite(directory child) error = %v", err)
+	}
+	if _, err := cli.SetDeleteOnClose(childOpen.HandleID, true); err != nil {
+		t.Fatalf("SetDeleteOnClose(directory child) error = %v", err)
+	}
+	if _, err := cli.CloseHandle(childOpen.HandleID); err != nil {
+		t.Fatalf("CloseHandle(delete directory child) error = %v", err)
+	}
+	if resp, err := cli.RemoveDirectory(cli.RootNodeID, "generated"); err != nil || !resp.Removed {
+		t.Fatalf("RemoveDirectory(empty) response=%+v error=%v", resp, err)
 	}
 }

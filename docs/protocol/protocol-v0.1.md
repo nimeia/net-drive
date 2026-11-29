@@ -6,27 +6,25 @@ Protocol v0.1 is the bring-up contract for a Windows-first, editor-optimized rem
 
 Currently implemented areas:
 - control channel: hello / auth / create-session / resume-session / heartbeat
-- metadata channel: lookup / getattr / opendir / readdir / rename
+- metadata channel: lookup / getattr / opendir / readdir / close-dir / create-dir / remove-dir / rename
 - data channel: open / create / read / write / flush / truncate / set-delete-on-close / close
 - events channel: subscribe / poll-events / ack-events / resync-snapshot
-- recovery channel: recover-handles / revalidate / resubscribe
+- recovery channel: recover-handles / revalidate / resubscribe / recover-dir-cursors
 
 Still deferred:
 - push-style watcher event streaming
 - lease / oplock-style cache negotiation
-- full Windows file semantic coverage
 - full handle replay semantics
 
 ## Transport
 
 Current implementation:
-- TCP placeholder transport
+- bounded TCP transport, optionally protected by TLS 1.2+
 - 4-byte big-endian frame length
 - 32-byte fixed header
 - JSON payload
 
-Planned evolution:
-- QUIC transport replacing TCP placeholder without changing higher-level message schema
+The message schema remains transport-agnostic so a future transport can replace TCP without changing filesystem operations.
 
 ## Frame Header
 
@@ -97,6 +95,12 @@ The header is always 32 bytes.
 | 27 | ReadDirResp |
 | 28 | RenameReq |
 | 29 | RenameResp |
+| 30 | CloseDirReq |
+| 31 | CloseDirResp |
+| 32 | CreateDirReq |
+| 33 | CreateDirResp |
+| 34 | RemoveDirReq |
+| 35 | RemoveDirResp |
 
 ### Data
 
@@ -131,6 +135,8 @@ The header is always 32 bytes.
 | 65 | AckEventsResp |
 | 66 | ResyncReq |
 | 67 | ResyncResp |
+| 68 | UnsubscribeReq |
+| 69 | UnsubscribeResp |
 
 ### Recovery
 
@@ -142,6 +148,8 @@ The header is always 32 bytes.
 | 73 | RevalidateResp |
 | 74 | ResubscribeReq |
 | 75 | ResubscribeResp |
+| 76 | RecoverDirCursorsReq |
+| 77 | RecoverDirCursorsResp |
 
 ## Message Schema Highlights
 
@@ -245,6 +253,7 @@ The header is always 32 bytes.
 | ERR_ALREADY_EXISTS | create or rename target already exists |
 | ERR_NOT_DIR | target is not a directory |
 | ERR_IS_DIR | target is a directory |
+| ERR_DIRECTORY_NOT_EMPTY | directory removal target contains entries |
 | ERR_INVALID_HANDLE | handle is unknown or closed |
 | ERR_ACCESS_DENIED | write/open mode denied |
 | ERR_WATCH_NOT_FOUND | watch id is unknown |

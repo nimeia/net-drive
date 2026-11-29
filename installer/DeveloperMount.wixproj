@@ -1,0 +1,18 @@
+<Project Sdk="WixToolset.Sdk/6.0.2">
+  <PropertyGroup>
+    <OutputType>Package</OutputType>
+    <Platform>x64</Platform>
+    <ProductVersion Condition="'$(ProductVersion)' == ''">0.9.0</ProductVersion>
+    <Publisher Condition="'$(Publisher)' == ''">nimeia</Publisher>
+    <SourceRoot Condition="'$(SourceRoot)' == ''">$(MSBuildThisFileDirectory)..</SourceRoot>
+    <BinDir Condition="'$(BinDir)' == ''">$(SourceRoot)\dist\store-stage</BinDir>
+    <OutputName>DeveloperMount-$(ProductVersion)-x64</OutputName>
+    <OutputPath>$(SourceRoot)\dist\store</OutputPath>
+    <IntermediateOutputPath>obj\$(Platform)\$(Configuration)\$(ProductVersion)\</IntermediateOutputPath>
+    <DefineConstants>ProductVersion=$(ProductVersion);Publisher=$(Publisher);SourceRoot=$(SourceRoot);BinDir=$(BinDir)</DefineConstants>
+    <SuppressValidation>false</SuppressValidation>
+    <!-- ICE91 warns about per-user files in PerUserProgramFilesFolder even though
+         this package is deliberately authored with Scope="perUser". -->
+    <SuppressIces>ICE61;ICE91</SuppressIces>
+  </PropertyGroup>
+</Project>

@@ -3,10 +3,13 @@ package mountcore
 import (
 	"errors"
 	"fmt"
+	gopath "path"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
+	"developer-mount/internal/clientcore"
 	platformwindows "developer-mount/internal/platform/windows"
 	"developer-mount/internal/protocol"
 )
@@ -15,6 +18,8 @@ var (
 	ErrInvalidHandle = errors.New("mountcore: invalid handle")
 	ErrIsDirectory   = errors.New("mountcore: path is a directory")
 	ErrNotDirectory  = errors.New("mountcore: path is not a directory")
+	ErrReadOnly      = errors.New("mountcore: volume is read-only")
+	ErrUnsupported   = errors.New("mountcore: client does not support write operations")
 )
 
 type ProtocolClient interface {
@@ -28,12 +33,25 @@ type ProtocolClient interface {
 	CloseHandle(handleID uint64) (protocol.CloseResp, error)
 }
 
+type WritableProtocolClient interface {
+	Create(parentNodeID uint64, name string, overwrite bool) (protocol.CreateResp, error)
+	OpenWrite(nodeID uint64, truncate bool) (protocol.OpenResp, error)
+	Write(handleID uint64, offset int64, data []byte) (protocol.WriteResp, error)
+	Flush(handleID uint64) (protocol.FlushResp, error)
+	Truncate(handleID uint64, size int64) (protocol.TruncateResp, error)
+	SetDeleteOnClose(handleID uint64, enabled bool) (protocol.SetDeleteOnCloseResp, error)
+	Rename(srcParentNodeID uint64, srcName string, dstParentNodeID uint64, dstName string, replace bool) (protocol.RenameResp, error)
+	CreateDirectory(parentNodeID uint64, name string) (protocol.CreateDirResp, error)
+	RemoveDirectory(parentNodeID uint64, name string) (protocol.RemoveDirResp, error)
+}
+
 type Options struct {
 	RootNodeID       uint64
 	VolumeName       string
 	ReadOnly         bool
 	CaseSensitive    bool
 	ReadDirBatchSize uint32
+	PathCacheTTL     time.Duration
 }
 
 type VolumeInfo struct {
@@ -59,6 +77,7 @@ type FileHandle struct {
 	RemoteHandleID uint64
 	Path           string
 	Info           FileInfo
+	DeleteOnClose  bool
 }
 
 type DirectoryHandle struct {
@@ -80,6 +99,11 @@ type ReadResult struct {
 	EOF    bool
 }
 
+type WriteResult struct {
+	BytesWritten int
+	NewSize      int64
+}
+
 type Snapshot struct {
 	CachedPaths      []string
 	OpenFileHandles  []FileHandle
@@ -94,10 +118,16 @@ type Mount struct {
 	opts   Options
 
 	mu               sync.RWMutex
-	pathCache        map[string]protocol.NodeInfo
+	pathCache        map[string]cachedPath
 	fileHandles      map[uint64]FileHandle
 	directoryHandles map[uint64]DirectoryHandle
 	nextLocalHandle  uint64
+}
+
+type cachedPath struct {
+	path      string
+	entry     protocol.NodeInfo
+	expiresAt time.Time
 }
 
 func New(client ProtocolClient, opts Options) *Mount {
@@ -110,11 +140,18 @@ func New(client ProtocolClient, opts Options) *Mount {
 	if opts.ReadDirBatchSize == 0 {
 		opts.ReadDirBatchSize = 128
 	}
+	if opts.PathCacheTTL <= 0 {
+		opts.PathCacheTTL = 2 * time.Second
+	}
 	return &Mount{
 		client: client,
 		opts:   opts,
-		pathCache: map[string]protocol.NodeInfo{
-			"/": {NodeID: opts.RootNodeID, ParentNodeID: opts.RootNodeID, Name: "", FileType: protocol.FileTypeDirectory},
+		pathCache: map[string]cachedPath{
+			"/": {
+				path:      "/",
+				entry:     protocol.NodeInfo{NodeID: opts.RootNodeID, ParentNodeID: opts.RootNodeID, Name: "", FileType: protocol.FileTypeDirectory},
+				expiresAt: time.Now().Add(opts.PathCacheTTL),
+			},
 		},
 		fileHandles:      map[uint64]FileHandle{},
 		directoryHandles: map[uint64]DirectoryHandle{},
@@ -168,6 +205,74 @@ func (m *Mount) Open(path string) (FileHandle, error) {
 	defer m.mu.Unlock()
 	id := m.allocLocalHandleLocked()
 	h := FileHandle{HandleID: id, RemoteHandleID: resp.HandleID, Path: info.Path, Info: info}
+	m.fileHandles[id] = h
+	return h, nil
+}
+
+func (m *Mount) OpenWrite(path string, truncate bool) (FileHandle, error) {
+	if m.opts.ReadOnly {
+		return FileHandle{}, ErrReadOnly
+	}
+	client, err := m.writableClient()
+	if err != nil {
+		return FileHandle{}, err
+	}
+	info, err := m.GetAttr(path)
+	if err != nil {
+		return FileHandle{}, err
+	}
+	if info.IsDirectory {
+		return FileHandle{}, ErrIsDirectory
+	}
+	resp, err := client.OpenWrite(info.NodeID, truncate)
+	if err != nil {
+		return FileHandle{}, err
+	}
+	if truncate {
+		info.Size = 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := m.allocLocalHandleLocked()
+	h := FileHandle{HandleID: id, RemoteHandleID: resp.HandleID, Path: info.Path, Info: info}
+	m.fileHandles[id] = h
+	return h, nil
+}
+
+func (m *Mount) Create(path string, overwrite bool) (FileHandle, error) {
+	if m.opts.ReadOnly {
+		return FileHandle{}, ErrReadOnly
+	}
+	client, err := m.writableClient()
+	if err != nil {
+		return FileHandle{}, err
+	}
+	normalized, err := platformwindows.NormalizeMountPath(path)
+	if err != nil {
+		return FileHandle{}, err
+	}
+	if normalized == "/" {
+		return FileHandle{}, fmt.Errorf("cannot create mount root")
+	}
+	parentPath := gopath.Dir(normalized)
+	name := gopath.Base(normalized)
+	parent, err := m.GetAttr(parentPath)
+	if err != nil {
+		return FileHandle{}, err
+	}
+	if !parent.IsDirectory {
+		return FileHandle{}, ErrNotDirectory
+	}
+	resp, err := client.Create(parent.NodeID, name, overwrite)
+	if err != nil {
+		return FileHandle{}, err
+	}
+	info := fileInfoFromNode(normalized, resp.Entry)
+	m.cachePath(normalized, resp.Entry)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := m.allocLocalHandleLocked()
+	h := FileHandle{HandleID: id, RemoteHandleID: resp.HandleID, Path: normalized, Info: info}
 	m.fileHandles[id] = h
 	return h, nil
 }
@@ -230,31 +335,291 @@ func (m *Mount) Read(handleID uint64, offset int64, length uint32) (ReadResult, 
 	return ReadResult{Data: resp.Data, Offset: resp.Offset, EOF: resp.EOF}, nil
 }
 
-func (m *Mount) Close(handleID uint64) error {
-	m.mu.Lock()
-	if h, ok := m.fileHandles[handleID]; ok {
-		delete(m.fileHandles, handleID)
-		m.mu.Unlock()
-		_, err := m.client.CloseHandle(h.RemoteHandleID)
-		return err
+func (m *Mount) Write(handleID uint64, offset int64, data []byte) (WriteResult, error) {
+	if m.opts.ReadOnly {
+		return WriteResult{}, ErrReadOnly
 	}
-	if _, ok := m.directoryHandles[handleID]; ok {
-		h := m.directoryHandles[handleID]
-		delete(m.directoryHandles, handleID)
-		m.mu.Unlock()
-		_, err := m.client.CloseDir(h.RemoteCursorID)
-		return err
+	client, err := m.writableClient()
+	if err != nil {
+		return WriteResult{}, err
+	}
+	m.mu.RLock()
+	h, ok := m.fileHandles[handleID]
+	m.mu.RUnlock()
+	if !ok {
+		return WriteResult{}, ErrInvalidHandle
+	}
+	resp, err := client.Write(h.RemoteHandleID, offset, data)
+	if err != nil {
+		return WriteResult{}, err
+	}
+	m.mu.Lock()
+	if current, ok := m.fileHandles[handleID]; ok && current.RemoteHandleID == h.RemoteHandleID {
+		current.Info.Size = resp.NewSize
+		m.fileHandles[handleID] = current
 	}
 	m.mu.Unlock()
+	return WriteResult{BytesWritten: resp.BytesWritten, NewSize: resp.NewSize}, nil
+}
+
+func (m *Mount) Flush(handleID uint64) error {
+	if m.opts.ReadOnly {
+		return ErrReadOnly
+	}
+	client, err := m.writableClient()
+	if err != nil {
+		return err
+	}
+	m.mu.RLock()
+	h, ok := m.fileHandles[handleID]
+	m.mu.RUnlock()
+	if !ok {
+		return ErrInvalidHandle
+	}
+	_, err = client.Flush(h.RemoteHandleID)
+	return err
+}
+
+func (m *Mount) Truncate(handleID uint64, size int64) (int64, error) {
+	if m.opts.ReadOnly {
+		return 0, ErrReadOnly
+	}
+	if size < 0 {
+		return 0, fmt.Errorf("invalid truncate size")
+	}
+	client, err := m.writableClient()
+	if err != nil {
+		return 0, err
+	}
+	m.mu.RLock()
+	h, ok := m.fileHandles[handleID]
+	m.mu.RUnlock()
+	if !ok {
+		return 0, ErrInvalidHandle
+	}
+	resp, err := client.Truncate(h.RemoteHandleID, size)
+	if err != nil {
+		return 0, err
+	}
+	m.mu.Lock()
+	if current, ok := m.fileHandles[handleID]; ok && current.RemoteHandleID == h.RemoteHandleID {
+		current.Info.Size = resp.Size
+		m.fileHandles[handleID] = current
+	}
+	m.mu.Unlock()
+	return resp.Size, nil
+}
+
+func (m *Mount) SetDeleteOnClose(handleID uint64, enabled bool) error {
+	if m.opts.ReadOnly {
+		return ErrReadOnly
+	}
+	client, err := m.writableClient()
+	if err != nil {
+		return err
+	}
+	m.mu.RLock()
+	h, ok := m.fileHandles[handleID]
+	m.mu.RUnlock()
+	if !ok {
+		return ErrInvalidHandle
+	}
+	if _, err = client.SetDeleteOnClose(h.RemoteHandleID, enabled); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if current, ok := m.fileHandles[handleID]; ok && current.RemoteHandleID == h.RemoteHandleID {
+		current.DeleteOnClose = enabled
+		m.fileHandles[handleID] = current
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Mount) Rename(srcPath, dstPath string, replace bool) (FileInfo, error) {
+	if m.opts.ReadOnly {
+		return FileInfo{}, ErrReadOnly
+	}
+	client, err := m.writableClient()
+	if err != nil {
+		return FileInfo{}, err
+	}
+	src, err := platformwindows.NormalizeMountPath(srcPath)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	dst, err := platformwindows.NormalizeMountPath(dstPath)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	if src == "/" || dst == "/" {
+		return FileInfo{}, fmt.Errorf("cannot rename mount root")
+	}
+	srcParent, err := m.GetAttr(gopath.Dir(src))
+	if err != nil {
+		return FileInfo{}, err
+	}
+	dstParent, err := m.GetAttr(gopath.Dir(dst))
+	if err != nil {
+		return FileInfo{}, err
+	}
+	resp, err := client.Rename(srcParent.NodeID, gopath.Base(src), dstParent.NodeID, gopath.Base(dst), replace)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	m.mu.Lock()
+	srcKey := m.cacheKey(src)
+	dstKey := m.cacheKey(dst)
+	delete(m.pathCache, srcKey)
+	delete(m.pathCache, dstKey)
+	srcPrefix := strings.TrimSuffix(srcKey, "/") + "/"
+	for key := range m.pathCache {
+		if strings.HasPrefix(key, srcPrefix) {
+			delete(m.pathCache, key)
+		}
+	}
+	for id, handle := range m.fileHandles {
+		suffix, ok := mountPathSuffix(handle.Path, src, m.opts.CaseSensitive)
+		if !ok {
+			continue
+		}
+		handle.Path = dst + suffix
+		handle.Info.Path = handle.Path
+		if handle.Path == dst {
+			handle.Info.ParentNodeID = resp.Entry.ParentNodeID
+			handle.Info.Name = resp.Entry.Name
+		}
+		m.fileHandles[id] = handle
+	}
+	for id, handle := range m.directoryHandles {
+		suffix, ok := mountPathSuffix(handle.Path, src, m.opts.CaseSensitive)
+		if !ok {
+			continue
+		}
+		handle.Path = dst + suffix
+		handle.Info.Path = handle.Path
+		if handle.Path == dst {
+			handle.Info.ParentNodeID = resp.Entry.ParentNodeID
+			handle.Info.Name = resp.Entry.Name
+		}
+		m.directoryHandles[id] = handle
+	}
+	m.mu.Unlock()
+	m.cachePath(dst, resp.Entry)
+	return fileInfoFromNode(dst, resp.Entry), nil
+}
+
+func (m *Mount) CreateDirectory(path string) (FileInfo, error) {
+	if m.opts.ReadOnly {
+		return FileInfo{}, ErrReadOnly
+	}
+	client, err := m.writableClient()
+	if err != nil {
+		return FileInfo{}, err
+	}
+	normalized, err := platformwindows.NormalizeMountPath(path)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	if normalized == "/" {
+		return FileInfo{}, fmt.Errorf("cannot create mount root")
+	}
+	parentPath := gopath.Dir(normalized)
+	parent, err := m.GetAttr(parentPath)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	if !parent.IsDirectory {
+		return FileInfo{}, ErrNotDirectory
+	}
+	resp, err := client.CreateDirectory(parent.NodeID, gopath.Base(normalized))
+	if err != nil {
+		return FileInfo{}, err
+	}
+	m.cachePath(normalized, resp.Entry)
+	return fileInfoFromNode(normalized, resp.Entry), nil
+}
+
+func (m *Mount) RemoveDirectory(path string) error {
+	if m.opts.ReadOnly {
+		return ErrReadOnly
+	}
+	client, err := m.writableClient()
+	if err != nil {
+		return err
+	}
+	normalized, err := platformwindows.NormalizeMountPath(path)
+	if err != nil {
+		return err
+	}
+	if normalized == "/" {
+		return fmt.Errorf("cannot remove mount root")
+	}
+	parentPath := gopath.Dir(normalized)
+	parent, err := m.GetAttr(parentPath)
+	if err != nil {
+		return err
+	}
+	resp, err := client.RemoveDirectory(parent.NodeID, gopath.Base(normalized))
+	if err != nil {
+		return err
+	}
+	if !resp.Removed {
+		return fmt.Errorf("remote directory was not removed")
+	}
+	m.mu.Lock()
+	delete(m.pathCache, m.cacheKey(normalized))
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Mount) Close(handleID uint64) error {
+	m.mu.RLock()
+	if h, ok := m.fileHandles[handleID]; ok {
+		m.mu.RUnlock()
+		_, err := m.client.CloseHandle(h.RemoteHandleID)
+		if err == nil {
+			m.mu.Lock()
+			delete(m.fileHandles, handleID)
+			if h.DeleteOnClose {
+				m.invalidatePathLocked(h.Path)
+			}
+			m.mu.Unlock()
+		}
+		return err
+	}
+	if h, ok := m.directoryHandles[handleID]; ok {
+		m.mu.RUnlock()
+		_, err := m.client.CloseDir(h.RemoteCursorID)
+		if err == nil {
+			m.mu.Lock()
+			delete(m.directoryHandles, handleID)
+			m.mu.Unlock()
+		}
+		return err
+	}
+	m.mu.RUnlock()
 	return ErrInvalidHandle
+}
+
+func (m *Mount) GetHandleInfo(handleID uint64) (FileInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if handle, ok := m.fileHandles[handleID]; ok {
+		return handle.Info, nil
+	}
+	if handle, ok := m.directoryHandles[handleID]; ok {
+		return handle.Info, nil
+	}
+	return FileInfo{}, ErrInvalidHandle
 }
 
 func (m *Mount) Snapshot() Snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	cachedPaths := make([]string, 0, len(m.pathCache))
-	for path := range m.pathCache {
-		cachedPaths = append(cachedPaths, path)
+	for _, cached := range m.pathCache {
+		cachedPaths = append(cachedPaths, cached.path)
 	}
 	sort.Strings(cachedPaths)
 	fileHandles := make([]FileHandle, 0, len(m.fileHandles))
@@ -268,17 +633,123 @@ func (m *Mount) Snapshot() Snapshot {
 	return Snapshot{CachedPaths: cachedPaths, OpenFileHandles: fileHandles, OpenDirHandles: dirHandles, RootNodeID: m.opts.RootNodeID, ReadDirBatchSize: m.opts.ReadDirBatchSize, VolumeName: m.opts.VolumeName}
 }
 
+func (m *Mount) ApplyRecovery(report clientcore.RecoveryReport) {
+	recovered := make(map[uint64]protocol.RecoverHandleResult, len(report.Handles))
+	for _, result := range report.Handles {
+		recovered[result.PreviousHandleID] = result
+	}
+	m.mu.Lock()
+	for localID, handle := range m.fileHandles {
+		result, ok := recovered[handle.RemoteHandleID]
+		if !ok {
+			continue
+		}
+		if result.Error != "" || result.HandleID == 0 {
+			delete(m.fileHandles, localID)
+			continue
+		}
+		handle.RemoteHandleID = result.HandleID
+		handle.Info.Size = result.Size
+		handle.DeleteOnClose = handle.DeleteOnClose || result.DeleteOnClose
+		m.fileHandles[localID] = handle
+	}
+	for _, result := range report.Nodes {
+		for path, cached := range m.pathCache {
+			if cached.entry.NodeID != result.NodeID {
+				continue
+			}
+			if !result.Exists || result.Error != "" {
+				delete(m.pathCache, path)
+				continue
+			}
+			cached.entry = result.Entry
+			cached.expiresAt = time.Now().Add(m.opts.PathCacheTTL)
+			m.pathCache[path] = cached
+		}
+	}
+	recoveredCursors := make(map[uint64]protocol.RecoverDirCursorResult, len(report.DirCursors))
+	for _, result := range report.DirCursors {
+		recoveredCursors[result.PreviousDirCursorID] = result
+	}
+	for localID, handle := range m.directoryHandles {
+		result, ok := recoveredCursors[handle.RemoteCursorID]
+		if !ok {
+			continue
+		}
+		if result.Error != "" || result.DirCursorID == 0 {
+			delete(m.directoryHandles, localID)
+			continue
+		}
+		handle.RemoteCursorID = result.DirCursorID
+		m.directoryHandles[localID] = handle
+	}
+	m.mu.Unlock()
+}
+
+func (m *Mount) InvalidateEvents(events []protocol.WatchEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, event := range events {
+		for _, rawPath := range []string{event.Path, event.OldPath} {
+			if rawPath == "" {
+				continue
+			}
+			path, err := platformwindows.NormalizeMountPath(rawPath)
+			if err != nil {
+				continue
+			}
+			key := m.cacheKey(path)
+			delete(m.pathCache, key)
+			prefix := strings.TrimSuffix(key, "/") + "/"
+			for cachedPath := range m.pathCache {
+				if strings.HasPrefix(cachedPath, prefix) {
+					delete(m.pathCache, cachedPath)
+				}
+			}
+		}
+	}
+}
+
+func (m *Mount) InvalidateAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pathCache = map[string]cachedPath{
+		m.cacheKey("/"): {
+			path:      "/",
+			entry:     protocol.NodeInfo{NodeID: m.opts.RootNodeID, ParentNodeID: m.opts.RootNodeID, Name: "", FileType: protocol.FileTypeDirectory},
+			expiresAt: time.Now().Add(m.opts.PathCacheTTL),
+		},
+	}
+}
+
+func (m *Mount) invalidatePathLocked(path string) {
+	key := m.cacheKey(path)
+	delete(m.pathCache, key)
+	prefix := strings.TrimSuffix(key, "/") + "/"
+	for cachedPath := range m.pathCache {
+		if strings.HasPrefix(cachedPath, prefix) {
+			delete(m.pathCache, cachedPath)
+		}
+	}
+}
+
 func (m *Mount) resolvePath(input string) (string, protocol.NodeInfo, error) {
 	normalized, err := platformwindows.NormalizeMountPath(input)
 	if err != nil {
 		return "", protocol.NodeInfo{}, err
 	}
+	key := m.cacheKey(normalized)
 	m.mu.RLock()
-	if entry, ok := m.pathCache[normalized]; ok {
+	if cached, ok := m.pathCache[key]; ok && time.Now().Before(cached.expiresAt) {
 		m.mu.RUnlock()
-		return normalized, entry, nil
+		return normalized, cached.entry, nil
 	}
 	m.mu.RUnlock()
+	m.mu.Lock()
+	if cached, ok := m.pathCache[key]; ok && !time.Now().Before(cached.expiresAt) {
+		delete(m.pathCache, key)
+	}
+	m.mu.Unlock()
 	parts, err := platformwindows.SplitMountPath(normalized)
 	if err != nil {
 		return "", protocol.NodeInfo{}, err
@@ -287,12 +758,13 @@ func (m *Mount) resolvePath(input string) (string, protocol.NodeInfo, error) {
 	current := protocol.NodeInfo{NodeID: m.opts.RootNodeID, ParentNodeID: m.opts.RootNodeID, FileType: protocol.FileTypeDirectory}
 	for _, part := range parts {
 		nextPath := platformwindows.JoinMountPath(currentPath, part)
+		nextKey := m.cacheKey(nextPath)
 		m.mu.RLock()
-		cached, ok := m.pathCache[nextPath]
+		cached, ok := m.pathCache[nextKey]
 		m.mu.RUnlock()
-		if ok {
+		if ok && time.Now().Before(cached.expiresAt) {
 			currentPath = nextPath
-			current = cached
+			current = cached.entry
 			continue
 		}
 		resp, err := m.client.Lookup(current.NodeID, part)
@@ -309,13 +781,45 @@ func (m *Mount) resolvePath(input string) (string, protocol.NodeInfo, error) {
 func (m *Mount) cachePath(path string, entry protocol.NodeInfo) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.pathCache[path] = entry
+	m.pathCache[m.cacheKey(path)] = cachedPath{path: path, entry: entry, expiresAt: time.Now().Add(m.opts.PathCacheTTL)}
+}
+
+func (m *Mount) cacheKey(path string) string {
+	if m.opts.CaseSensitive {
+		return path
+	}
+	return strings.ToLower(path)
+}
+
+func (m *Mount) writableClient() (WritableProtocolClient, error) {
+	client, ok := m.client.(WritableProtocolClient)
+	if !ok {
+		return nil, ErrUnsupported
+	}
+	return client, nil
 }
 
 func (m *Mount) allocLocalHandleLocked() uint64 {
 	id := m.nextLocalHandle
 	m.nextLocalHandle++
 	return id
+}
+
+func mountPathSuffix(path, root string, caseSensitive bool) (string, bool) {
+	equal := func(left, right string) bool {
+		if caseSensitive {
+			return left == right
+		}
+		return strings.EqualFold(left, right)
+	}
+	if equal(path, root) {
+		return "", true
+	}
+	prefix := strings.TrimSuffix(root, "/") + "/"
+	if len(path) < len(prefix) || !equal(path[:len(prefix)], prefix) {
+		return "", false
+	}
+	return path[len(root):], true
 }
 
 func fileInfoFromNode(path string, node protocol.NodeInfo) FileInfo {

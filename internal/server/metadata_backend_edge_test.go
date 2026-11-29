@@ -19,11 +19,11 @@ func TestMetadataBackendCreateOverwriteAndAlreadyExists(t *testing.T) {
 		t.Fatalf("newMetadataBackend() error = %v", err)
 	}
 
-	if _, _, err := backend.CreateFile(backend.RootNodeID(), "dup.txt", false); !errors.Is(err, errAlreadyExists) {
+	if _, _, err := backend.CreateFile(backend.RootNodeID(), "DUP.TXT", false); !errors.Is(err, errAlreadyExists) {
 		t.Fatalf("CreateFile(no-overwrite) error = %v, want errAlreadyExists", err)
 	}
 
-	entry, handleID, err := backend.CreateFile(backend.RootNodeID(), "dup.txt", true)
+	entry, handleID, err := backend.CreateFile(backend.RootNodeID(), "DUP.TXT", true)
 	if err != nil {
 		t.Fatalf("CreateFile(overwrite) error = %v", err)
 	}
@@ -40,6 +40,188 @@ func TestMetadataBackendCreateOverwriteAndAlreadyExists(t *testing.T) {
 	}
 	if len(data) != 0 {
 		t.Fatalf("overwritten file size = %d, want 0", len(data))
+	}
+}
+
+func TestMetadataBackendCaseOnlyRename(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "readme.md"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamed, err := backend.RenamePath(backend.RootNodeID(), "README.MD", backend.RootNodeID(), "README.md", false)
+	if err != nil {
+		t.Fatalf("RenamePath(case-only) error = %v", err)
+	}
+	if renamed.Name != "README.md" {
+		t.Fatalf("RenamePath(case-only) entry = %+v", renamed)
+	}
+	if _, err := backend.Lookup(backend.RootNodeID(), "readme.md"); err != nil {
+		t.Fatalf("case-insensitive Lookup() after rename error = %v", err)
+	}
+}
+
+func TestMetadataBackendReplacedDestinationHandleCannotDeleteNewTarget(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "source.txt"), []byte("source"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "target.txt"), []byte("old-target"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := backend.Lookup(backend.RootNodeID(), "target.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetHandle, _, err := backend.OpenFile(target.NodeID, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.SetDeleteOnClose(targetHandle, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.RenamePath(backend.RootNodeID(), "source.txt", backend.RootNodeID(), "target.txt", true); err != nil {
+		t.Fatalf("RenamePath(replace) error = %v", err)
+	}
+	if err := backend.CloseHandle(targetHandle); err != nil {
+		t.Fatalf("CloseHandle(replaced target) error = %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "target.txt"))
+	if err != nil {
+		t.Fatalf("ReadFile(new target) error = %v", err)
+	}
+	if string(data) != "source" {
+		t.Fatalf("new target data = %q, want source", data)
+	}
+}
+
+func TestMetadataBackendDirectoryLifecycle(t *testing.T) {
+	root := t.TempDir()
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatalf("newMetadataBackend() error = %v", err)
+	}
+
+	entry, err := backend.CreateDirectory(backend.RootNodeID(), "generated")
+	if err != nil {
+		t.Fatalf("CreateDirectory() error = %v", err)
+	}
+	if entry.FileType != "directory" {
+		t.Fatalf("CreateDirectory() entry = %+v", entry)
+	}
+	if _, err := backend.CreateDirectory(backend.RootNodeID(), "GENERATED"); !errors.Is(err, errAlreadyExists) {
+		t.Fatalf("duplicate CreateDirectory() error = %v, want errAlreadyExists", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "generated", "child.txt"), []byte("data"), 0o644); err != nil {
+		t.Fatalf("WriteFile(child) error = %v", err)
+	}
+	if err := backend.RemoveDirectory(backend.RootNodeID(), "generated"); !errors.Is(err, errDirectoryNotEmpty) {
+		t.Fatalf("RemoveDirectory(non-empty) error = %v, want errDirectoryNotEmpty", err)
+	}
+	if err := os.Remove(filepath.Join(root, "generated", "child.txt")); err != nil {
+		t.Fatalf("Remove(child) error = %v", err)
+	}
+	if err := backend.RemoveDirectory(backend.RootNodeID(), "GENERATED"); err != nil {
+		t.Fatalf("RemoveDirectory(empty) error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "generated")); !os.IsNotExist(err) {
+		t.Fatalf("Stat(removed directory) error = %v, want not-exist", err)
+	}
+}
+
+func TestMetadataBackendHandleRecoveryIsIdempotent(t *testing.T) {
+	root := t.TempDir()
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sessionID = 77
+	entry, previousHandleID, err := backend.CreateFileForSession(sessionID, backend.RootNodeID(), "recover.txt", false)
+	if err != nil {
+		t.Fatalf("CreateFileForSession() error = %v", err)
+	}
+	firstHandleID, _, err := backend.RecoverFileHandleForSession(sessionID, previousHandleID, entry.NodeID, true, true)
+	if err != nil {
+		t.Fatalf("first RecoverFileHandleForSession() error = %v", err)
+	}
+	secondHandleID, _, err := backend.RecoverFileHandleForSession(sessionID, previousHandleID, entry.NodeID, true, true)
+	if err != nil {
+		t.Fatalf("second RecoverFileHandleForSession() error = %v", err)
+	}
+	if firstHandleID != secondHandleID {
+		t.Fatalf("recovered handle ids = %d and %d, want idempotent result", firstHandleID, secondHandleID)
+	}
+	_, handles, _ := backend.ObjectCounts()
+	if handles != 1 {
+		t.Fatalf("open handle count = %d, want 1", handles)
+	}
+	if err := backend.CloseHandleForSession(sessionID, firstHandleID); err != nil {
+		t.Fatalf("CloseHandleForSession() error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "recover.txt")); !os.IsNotExist(err) {
+		t.Fatalf("delete-on-close stat error = %v, want not-exist", err)
+	}
+}
+
+func TestMetadataBackendCloseSessionHonorsDeleteOnClose(t *testing.T) {
+	root := t.TempDir()
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sessionID = 88
+	_, handleID, err := backend.CreateFileForSession(sessionID, backend.RootNodeID(), "session-temp.txt", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.SetDeleteOnCloseForSession(sessionID, handleID, true); err != nil {
+		t.Fatal(err)
+	}
+	backend.CloseSession(sessionID)
+	if _, err := os.Stat(filepath.Join(root, "session-temp.txt")); !os.IsNotExist(err) {
+		t.Fatalf("delete-on-close stat error = %v, want not-exist", err)
+	}
+	_, handles, _ := backend.ObjectCounts()
+	if handles != 0 {
+		t.Fatalf("open handles after CloseSession = %d, want 0", handles)
+	}
+}
+
+func TestMetadataBackendDirectoryCursorRecoveryIsIdempotent(t *testing.T) {
+	root := t.TempDir()
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sessionID = 99
+	previousCursorID, err := backend.OpenDirForSession(sessionID, backend.RootNodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstCursorID, err := backend.RecoverDirCursorForSession(sessionID, previousCursorID, backend.RootNodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondCursorID, err := backend.RecoverDirCursorForSession(sessionID, previousCursorID, backend.RootNodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstCursorID != secondCursorID {
+		t.Fatalf("recovered cursor ids = %d and %d, want idempotent result", firstCursorID, secondCursorID)
+	}
+	_, _, cursors := backend.ObjectCounts()
+	if cursors != 1 {
+		t.Fatalf("cursor count = %d, want 1", cursors)
+	}
+	if err := backend.CloseDirForSession(sessionID, firstCursorID); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -71,6 +253,26 @@ func TestMetadataBackendOpenDirFileAndOpenFileDirErrors(t *testing.T) {
 	}
 	if _, _, err := backend.OpenFile(dirNode.NodeID, false, false); !isDir(err) {
 		t.Fatalf("OpenFile(dir) error = %v, want is-dir", err)
+	}
+}
+
+func TestMetadataBackendRejectsSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside"), 0o644); err != nil {
+		t.Fatalf("WriteFile(outside) error = %v", err)
+	}
+	link := filepath.Join(root, "escape.txt")
+	if err := os.Symlink(outsideFile, link); err != nil {
+		t.Skipf("symlink creation is unavailable: %v", err)
+	}
+	backend, err := newMetadataBackend(root)
+	if err != nil {
+		t.Fatalf("newMetadataBackend() error = %v", err)
+	}
+	if _, err := backend.Lookup(backend.RootNodeID(), "escape.txt"); !errors.Is(err, errAccessDenied) {
+		t.Fatalf("Lookup(symlink escape) error = %v, want access denied", err)
 	}
 }
 

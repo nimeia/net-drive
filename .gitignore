@@ -5,3 +5,10 @@
 *.test
 .coverprofile
 /.cache/
+rsrc_windows_*.syso
+/cmd/devmount-ui/RC*
+/desktop-ui/node_modules/
+/desktop-ui/dist/
+/desktop-ui/.vite*.log
+/installer/bin/
+/installer/obj/

@@ -9,7 +9,7 @@ import (
 // NormalizeMountPath converts a WinFsp-style path into a stable absolute mount
 // path rooted at "/". Parent traversal outside the mount root is rejected.
 func NormalizeMountPath(input string) (string, error) {
-	replaced := strings.ReplaceAll(strings.TrimSpace(input), "\\", "/")
+	replaced := strings.ReplaceAll(input, "\\", "/")
 	if replaced == "" || replaced == "." {
 		return "/", nil
 	}
@@ -48,7 +48,7 @@ func JoinMountPath(parent, name string) string {
 	if err != nil {
 		normalizedParent = "/"
 	}
-	child := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	child := strings.ReplaceAll(name, "\\", "/")
 	child = strings.Trim(child, "/")
 	joined := normalizedParent
 	if child != "" {

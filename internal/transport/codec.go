@@ -9,10 +9,15 @@ import (
 	"developer-mount/internal/protocol"
 )
 
+const MaxFrameSize uint32 = 16 * 1024 * 1024
+
 func EncodeFrame(header protocol.Header, payload any) ([]byte, error) {
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal payload: %w", err)
+	}
+	if uint64(protocol.HeaderLength)+uint64(len(payloadBytes)) > uint64(MaxFrameSize) {
+		return nil, fmt.Errorf("frame length %d exceeds limit %d", uint64(protocol.HeaderLength)+uint64(len(payloadBytes)), MaxFrameSize)
 	}
 	header.Magic = [4]byte{'D', 'M', 'N', 'T'}
 	header.Version = protocol.Version
@@ -36,6 +41,9 @@ func DecodeFrame(r io.Reader) (protocol.Header, []byte, error) {
 	frameLen := binary.BigEndian.Uint32(lenBuf)
 	if frameLen < protocol.HeaderLength {
 		return header, nil, fmt.Errorf("invalid frame length %d", frameLen)
+	}
+	if frameLen > MaxFrameSize {
+		return header, nil, fmt.Errorf("frame length %d exceeds limit %d", frameLen, MaxFrameSize)
 	}
 	frame := make([]byte, frameLen)
 	if _, err := io.ReadFull(r, frame); err != nil {

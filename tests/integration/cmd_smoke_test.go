@@ -83,6 +83,13 @@ func buildBinary(t *testing.T, repo, pkg, output string) {
 	}
 }
 
+func executableName(name string) string {
+	if runtime.GOOS == "windows" {
+		return name + ".exe"
+	}
+	return name
+}
+
 func TestServerAndClientBinarySmoke(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping smoke test in short mode")
@@ -90,8 +97,8 @@ func TestServerAndClientBinarySmoke(t *testing.T) {
 
 	repo := repoRoot(t)
 	binDir := t.TempDir()
-	serverBin := filepath.Join(binDir, "devmount-server")
-	clientBin := filepath.Join(binDir, "devmount-client")
+	serverBin := filepath.Join(binDir, executableName("devmount-server"))
+	clientBin := filepath.Join(binDir, executableName("devmount-client"))
 	buildBinary(t, repo, "./cmd/devmount-server", serverBin)
 	buildBinary(t, repo, "./cmd/devmount-client", clientBin)
 
@@ -101,8 +108,10 @@ func TestServerAndClientBinarySmoke(t *testing.T) {
 	}
 	serverAddr := pickFreeAddr(t)
 	statusAddr := pickFreeAddr(t)
-	configPath := filepath.Join(t.TempDir(), "devmount-smoke.json")
-	cfg := server.ServerConfig{Addr: serverAddr, RootPath: root, AuthToken: "smoke-token", StatusAddr: statusAddr}
+	configDir := t.TempDir()
+	configPath := filepath.Join(configDir, "devmount-smoke.json")
+	auditPath := filepath.Join(configDir, "audit.jsonl")
+	cfg := server.ServerConfig{Addr: serverAddr, RootPath: root, AuthToken: "smoke-integration-token", StatusAddr: statusAddr, AuditLogPath: auditPath}
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatalf("json.Marshal(config) error = %v", err)
@@ -135,7 +144,7 @@ func TestServerAndClientBinarySmoke(t *testing.T) {
 
 	clientCtx, clientCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer clientCancel()
-	clientCmd := exec.CommandContext(clientCtx, clientBin, "-addr", serverAddr, "-token", "smoke-token")
+	clientCmd := exec.CommandContext(clientCtx, clientBin, "-addr", serverAddr, "-token", "smoke-integration-token")
 	clientCmd.Dir = repo
 	output, err := clientCmd.CombinedOutput()
 	if err != nil {
@@ -149,5 +158,16 @@ func TestServerAndClientBinarySmoke(t *testing.T) {
 	}
 	if !strings.Contains(outStr, "smoke.txt") {
 		t.Fatalf("client output missing smoke.txt\n%s", outStr)
+	}
+	auditBytes, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("ReadFile(audit) error = %v", err)
+	}
+	auditText := string(auditBytes)
+	if !strings.Contains(auditText, `"action":"response"`) || !strings.Contains(auditText, `"request_opcode":22`) || !strings.Contains(auditText, `"outcome":"success"`) {
+		t.Fatalf("audit log missing successful metadata request:\n%s", auditText)
+	}
+	if strings.Contains(auditText, "smoke-integration-token") {
+		t.Fatalf("audit log contains authentication token:\n%s", auditText)
 	}
 }

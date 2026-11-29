@@ -1,24 +1,32 @@
 package clientcore
 
 import (
+	"crypto/tls"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"developer-mount/internal/buildinfo"
 )
 
 const (
-	defaultClientName    = "devmount-client"
-	defaultClientVersion = "0.6.0"
-	defaultMountName     = "workspace-dev"
+	defaultClientName     = "devmount-client"
+	defaultMountName      = "workspace-dev"
+	defaultDialTimeout    = 10 * time.Second
+	defaultRequestTimeout = 10 * time.Second
 )
 
 type Client struct {
-	Addr       string
-	Conn       net.Conn
-	Dial       func(network, addr string) (net.Conn, error)
-	SessionID  uint64
-	RootNodeID uint64
+	Addr           string
+	Conn           net.Conn
+	Dial           func(network, addr string) (net.Conn, error)
+	DialTimeout    time.Duration
+	RequestTimeout time.Duration
+	TLSConfig      *tls.Config
+	SessionID      uint64
+	RootNodeID     uint64
 
 	reqMu     sync.Mutex
 	nextReqID atomic.Uint64
@@ -51,11 +59,11 @@ type RuntimeState struct {
 }
 
 func New(addr string) *Client {
-	c := &Client{Addr: addr, RootNodeID: 1}
+	c := &Client{Addr: addr, RootNodeID: 1, DialTimeout: defaultDialTimeout, RequestTimeout: defaultRequestTimeout}
 	c.nextReqID.Store(1)
 	c.state = RuntimeState{
 		ClientName:        defaultClientName,
-		ClientVersion:     defaultClientVersion,
+		ClientVersion:     buildinfo.Version,
 		MountName:         defaultMountName,
 		TrackedHandles:    map[uint64]TrackedHandle{},
 		TrackedDirCursors: map[uint64]TrackedDirCursor{},
@@ -66,9 +74,24 @@ func New(addr string) *Client {
 }
 
 func (c *Client) Connect() error {
+	c.reqMu.Lock()
+	defer c.reqMu.Unlock()
+	if c.Conn != nil {
+		return fmt.Errorf("client is already connected")
+	}
 	dial := c.Dial
 	if dial == nil {
-		dial = net.Dial
+		timeout := c.DialTimeout
+		if timeout <= 0 {
+			timeout = defaultDialTimeout
+		}
+		dialer := net.Dialer{Timeout: timeout}
+		if c.TLSConfig != nil {
+			tlsDialer := tls.Dialer{NetDialer: &dialer, Config: c.TLSConfig.Clone()}
+			dial = tlsDialer.Dial
+		} else {
+			dial = dialer.Dial
+		}
 	}
 	conn, err := dial("tcp", c.Addr)
 	if err != nil {
@@ -79,10 +102,26 @@ func (c *Client) Connect() error {
 }
 
 func (c *Client) Close() error {
+	c.reqMu.Lock()
+	defer c.reqMu.Unlock()
 	if c.Conn == nil {
 		return nil
 	}
-	return c.Conn.Close()
+	conn := c.Conn
+	c.Conn = nil
+	return conn.Close()
+}
+
+func (c *Client) sessionID() uint64 {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.SessionID
+}
+
+func (c *Client) setSessionID(sessionID uint64) {
+	c.stateMu.Lock()
+	c.SessionID = sessionID
+	c.stateMu.Unlock()
 }
 
 func (c *Client) SnapshotState() RuntimeState {

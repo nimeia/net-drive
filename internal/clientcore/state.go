@@ -37,6 +37,7 @@ type RecoverySnapshot struct {
 	Handles          []protocol.RecoverHandleSpec
 	NodeIDs          []uint64
 	Watches          []protocol.ResubscribeSpec
+	DirCursors       []protocol.RecoverDirCursorSpec
 }
 
 func (s RuntimeState) clone() RuntimeState {
@@ -97,7 +98,21 @@ func (s RuntimeState) recoverySnapshot(sessionID uint64) RecoverySnapshot {
 			PreviousWatchID: watch.WatchID,
 			NodeID:          watch.NodeID,
 			Recursive:       watch.Recursive,
-			AfterSeq:        max(watch.LastAckedSeq, watch.LastSeenSeq),
+			AfterSeq:        watch.LastAckedSeq,
+		})
+	}
+
+	cursorIDs := make([]uint64, 0, len(s.TrackedDirCursors))
+	for cursorID := range s.TrackedDirCursors {
+		cursorIDs = append(cursorIDs, cursorID)
+	}
+	slices.Sort(cursorIDs)
+	cursors := make([]protocol.RecoverDirCursorSpec, 0, len(cursorIDs))
+	for _, cursorID := range cursorIDs {
+		cursor := s.TrackedDirCursors[cursorID]
+		cursors = append(cursors, protocol.RecoverDirCursorSpec{
+			PreviousDirCursorID: cursor.DirCursorID,
+			NodeID:              cursor.NodeID,
 		})
 	}
 
@@ -107,6 +122,7 @@ func (s RuntimeState) recoverySnapshot(sessionID uint64) RecoverySnapshot {
 		Handles:          handles,
 		NodeIDs:          nodeIDs,
 		Watches:          watches,
+		DirCursors:       cursors,
 	}
 }
 
@@ -206,6 +222,12 @@ func (c *Client) updateWatch(watch TrackedWatch) {
 	}
 }
 
+func (c *Client) removeWatch(watchID uint64) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	delete(c.state.TrackedWatches, watchID)
+}
+
 func (c *Client) markWatchSeen(watchID, latestSeq uint64) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
@@ -230,6 +252,14 @@ func (c *Client) markWatchAcked(watchID, ackedSeq uint64) {
 }
 
 func (c *Client) applyRecoveredHandles(results []protocol.RecoverHandleResult) {
+	c.applyRecoveredHandlesWithSpecs(results, nil)
+}
+
+func (c *Client) applyRecoveredHandlesWithSpecs(results []protocol.RecoverHandleResult, specs []protocol.RecoverHandleSpec) {
+	specByPrevious := make(map[uint64]protocol.RecoverHandleSpec, len(specs))
+	for _, spec := range specs {
+		specByPrevious[spec.PreviousHandleID] = spec
+	}
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	for _, result := range results {
@@ -242,7 +272,12 @@ func (c *Client) applyRecoveredHandles(results []protocol.RecoverHandleResult) {
 		}
 		writable := previous.Writable
 		if !hadPrevious {
-			writable = lookupRecoveredWritable(result.NodeID, c.state.TrackedHandles)
+			if spec, ok := specByPrevious[result.PreviousHandleID]; ok {
+				writable = spec.Writable
+				previous.DeleteOnClose = spec.DeleteOnClose
+			} else {
+				writable = lookupRecoveredWritable(result.NodeID, c.state.TrackedHandles)
+			}
 		}
 		c.state.TrackedHandles[result.HandleID] = TrackedHandle{
 			HandleID:      result.HandleID,
@@ -267,12 +302,31 @@ func lookupRecoveredWritable(nodeID uint64, handles map[uint64]TrackedHandle) bo
 }
 
 func (c *Client) applyResubscribedWatches(results []protocol.ResubscribeResult) {
+	c.applyResubscribedWatchesWithSpecs(results, nil)
+}
+
+func (c *Client) applyResubscribedWatchesWithSpecs(results []protocol.ResubscribeResult, specs []protocol.ResubscribeSpec) {
+	specByPrevious := make(map[uint64]protocol.ResubscribeSpec, len(specs))
+	for _, spec := range specs {
+		specByPrevious[spec.PreviousWatchID] = spec
+	}
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	for _, result := range results {
 		previous, ok := c.state.TrackedWatches[result.PreviousWatchID]
 		if ok {
 			delete(c.state.TrackedWatches, result.PreviousWatchID)
+		}
+		if !ok {
+			if spec, found := specByPrevious[result.PreviousWatchID]; found {
+				previous = TrackedWatch{
+					WatchID:      result.PreviousWatchID,
+					NodeID:       spec.NodeID,
+					Recursive:    spec.Recursive,
+					LastAckedSeq: spec.AfterSeq,
+					LastSeenSeq:  spec.AfterSeq,
+				}
+			}
 		}
 		if result.Error != "" || result.WatchID == 0 {
 			continue
@@ -286,6 +340,39 @@ func (c *Client) applyResubscribedWatches(results []protocol.ResubscribeResult) 
 		}
 		if previous.NodeID != 0 {
 			c.state.TrackedNodes[previous.NodeID] = struct{}{}
+		}
+	}
+}
+
+func (c *Client) applyRevalidatedNodes(entries []protocol.RevalidateEntry) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	for _, entry := range entries {
+		if !entry.Exists || entry.Error != "" {
+			delete(c.state.TrackedNodes, entry.NodeID)
+			continue
+		}
+		c.state.TrackedNodes[entry.NodeID] = struct{}{}
+		if entry.Entry.ParentNodeID != 0 {
+			c.state.TrackedNodes[entry.Entry.ParentNodeID] = struct{}{}
+		}
+	}
+}
+
+func (c *Client) applyRecoveredDirCursors(results []protocol.RecoverDirCursorResult) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	for _, result := range results {
+		delete(c.state.TrackedDirCursors, result.PreviousDirCursorID)
+		if result.Error != "" || result.DirCursorID == 0 {
+			continue
+		}
+		c.state.TrackedDirCursors[result.DirCursorID] = TrackedDirCursor{
+			DirCursorID: result.DirCursorID,
+			NodeID:      result.NodeID,
+		}
+		if result.NodeID != 0 {
+			c.state.TrackedNodes[result.NodeID] = struct{}{}
 		}
 	}
 }

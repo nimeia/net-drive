@@ -6,12 +6,14 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"os"
 	"os/signal"
 	"syscall"
 
 	"developer-mount/internal/clientcore"
 	"developer-mount/internal/materialize"
 	"developer-mount/internal/mountcore"
+	"developer-mount/internal/protocol"
 	"developer-mount/internal/winclient"
 	"developer-mount/internal/winclientdiag"
 	"developer-mount/internal/winclientlog"
@@ -24,7 +26,10 @@ import (
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:17890", "server address")
-	token := flag.String("token", "devmount-dev-token", "authentication token")
+	token := flag.String("token", os.Getenv("DEVMOUNT_AUTH_TOKEN"), "authentication token (or set DEVMOUNT_AUTH_TOKEN)")
+	tlsCA := flag.String("tls-ca", "", "optional PEM CA bundle for TLS")
+	tlsServerName := flag.String("tls-server-name", "", "TLS server name override")
+	tlsInsecure := flag.Bool("tls-insecure-skip-verify", false, "skip TLS certificate verification (development only)")
 	clientInstanceID := flag.String("client-instance", "winfsp-smoke", "client instance id")
 	op := flag.String("op", "volume", "operation: volume|getattr|readdir|read|mount|materialize|selfcheck|export-diagnostics")
 	path := flag.String("path", "/", "mount-relative path")
@@ -32,34 +37,40 @@ func main() {
 	length := flag.Uint("length", 64, "read length")
 	maxEntries := flag.Uint("max-entries", 32, "max directory entries")
 	mountPoint := flag.String("mount-point", "M:", "winfsp mount point (windows only for -op mount)")
-	volumePrefix := flag.String("volume-prefix", "devmount", "winfsp volume prefix")
+	volumePrefix := flag.String("volume-prefix", "", "optional WinFsp network volume prefix")
 	localPath := flag.String("local-path", "devmount-local", "local target path for -op materialize")
-	hostBackend := flag.String("host-backend", winclient.HostBackendAuto, "host backend: auto|preflight|dispatcher-v1")
+	hostBackend := flag.String("host-backend", "", "host backend: empty for Cgofuse, or auto|preflight|dispatcher-v1")
 	diagnosticsPath := flag.String("diagnostics-path", "devmount-diagnostics.zip", "output zip path for -op export-diagnostics")
+	readOnly := flag.Bool("read-only", false, "mount the volume read-only")
 	flag.Parse()
-
-	cfg := winclient.Config{
-		Addr:             *addr,
-		Token:            *token,
-		ClientInstanceID: *clientInstanceID,
-		MountPoint:       *mountPoint,
-		VolumePrefix:     *volumePrefix,
-		Path:             *path,
-		LocalPath:        *localPath,
-		HostBackend:      *hostBackend,
-		Offset:           *offset,
-		Length:           uint32(*length),
-		MaxEntries:       uint32(*maxEntries),
-		LeaseSeconds:     30,
-	}.Normalized()
-
-	switch *op {
-	case "selfcheck", "export-diagnostics":
-		runDiagnostics(*op, cfg, *diagnosticsPath)
+	if *op == "selfcheck" || *op == "export-diagnostics" {
+		runDiagnostics(*op, winclient.Config{
+			Addr:             *addr,
+			Token:            *token,
+			ClientInstanceID: *clientInstanceID,
+			MountPoint:       *mountPoint,
+			VolumePrefix:     *volumePrefix,
+			Path:             *path,
+			LocalPath:        *localPath,
+			HostBackend:      *hostBackend,
+			Offset:           *offset,
+			Length:           uint32(*length),
+			MaxEntries:       uint32(*maxEntries),
+			LeaseSeconds:     30,
+		}.Normalized(), *diagnosticsPath)
 		return
 	}
-
-	cli := clientcore.New(cfg.Addr)
+	if *token == "" {
+		log.Fatal("authentication token is required; use -token or DEVMOUNT_AUTH_TOKEN")
+	}
+	cli := clientcore.New(*addr)
+	if *tlsCA != "" || *tlsServerName != "" || *tlsInsecure {
+		tlsConfig, err := clientcore.LoadTLSConfig(*tlsCA, *tlsServerName, *tlsInsecure)
+		if err != nil {
+			log.Fatal(err)
+		}
+		cli.TLSConfig = tlsConfig
+	}
 	if err := cli.Connect(); err != nil {
 		log.Fatal(err)
 	}
@@ -67,19 +78,18 @@ func main() {
 	if _, err := cli.Hello(); err != nil {
 		log.Fatal(err)
 	}
-	if _, err := cli.Auth(cfg.Token); err != nil {
+	if _, err := cli.Auth(*token); err != nil {
 		log.Fatal(err)
 	}
-	if _, err := cli.CreateSession(cfg.ClientInstanceID, cfg.LeaseSeconds); err != nil {
+	if _, err := cli.CreateSession(*clientInstanceID, 30); err != nil {
 		log.Fatal(err)
 	}
 	if _, err := cli.Heartbeat(); err != nil {
 		log.Fatal(err)
 	}
-	mount := mountcore.New(cli, mountcore.Options{RootNodeID: cli.RootNodeID, VolumeName: cfg.VolumePrefix, ReadOnly: true})
+	mount := mountcore.New(cli, mountcore.Options{RootNodeID: cli.RootNodeID, VolumeName: "devmount", ReadOnly: *readOnly})
 	adapter := adapterpkg.New(mount)
 	callbacks := winfsp.NewCallbacks(adapter)
-
 	switch *op {
 	case "volume":
 		info, status := callbacks.GetVolumeInfo()
@@ -88,49 +98,92 @@ func main() {
 		}
 		fmt.Printf("volume: name=%s readonly=%v case_sensitive=%v max_component=%d\n", info.Name, info.ReadOnly, info.CaseSensitive, info.MaxComponentLength)
 	case "getattr":
-		info, status := callbacks.GetFileInfo(cfg.Path)
+		info, status := callbacks.GetFileInfo(*path)
 		if status != winfsp.StatusSuccess {
-			log.Fatalf("GetFileInfo(%s) status=0x%08x", cfg.Path, uint32(status))
+			log.Fatalf("GetFileInfo(%s) status=0x%08x", *path, uint32(status))
 		}
 		fmt.Printf("getattr: path=%s node=%d dir=%v size=%d mode=%o\n", info.Path, info.NodeID, info.IsDirectory, info.Size, info.Mode)
 	case "readdir":
-		handle, status := callbacks.OpenDirectory(cfg.Path)
+		handle, status := callbacks.OpenDirectory(*path)
 		if status != winfsp.StatusSuccess {
-			log.Fatalf("OpenDirectory(%s) status=0x%08x", cfg.Path, uint32(status))
+			log.Fatalf("OpenDirectory(%s) status=0x%08x", *path, uint32(status))
 		}
 		defer func() { _ = callbacks.Close(handle.HandleID) }()
-		page, status := callbacks.ReadDirectory(handle.HandleID, 0, cfg.MaxEntries)
+		page, status := callbacks.ReadDirectory(handle.HandleID, 0, uint32(*maxEntries))
 		if status != winfsp.StatusSuccess {
-			log.Fatalf("ReadDirectory(%s) status=0x%08x", cfg.Path, uint32(status))
+			log.Fatalf("ReadDirectory(%s) status=0x%08x", *path, uint32(status))
 		}
 		fmt.Printf("readdir: path=%s eof=%v next_cookie=%d entries=%d\n", handle.Info.Path, page.EOF, page.NextCookie, len(page.Entries))
 		for _, entry := range page.Entries {
 			fmt.Printf("- %s node=%d dir=%v size=%d\n", entry.Path, entry.NodeID, entry.IsDirectory, entry.Size)
 		}
 	case "read":
-		handle, status := callbacks.Open(cfg.Path)
+		handle, status := callbacks.Open(*path)
 		if status != winfsp.StatusSuccess {
-			log.Fatalf("Open(%s) status=0x%08x", cfg.Path, uint32(status))
+			log.Fatalf("Open(%s) status=0x%08x", *path, uint32(status))
 		}
 		defer func() { _ = callbacks.Close(handle.HandleID) }()
-		data, eof, status := callbacks.Read(handle.HandleID, cfg.Offset, cfg.Length)
+		data, eof, status := callbacks.Read(handle.HandleID, *offset, uint32(*length))
 		if status != winfsp.StatusSuccess {
-			log.Fatalf("Read(%s) status=0x%08x", cfg.Path, uint32(status))
+			log.Fatalf("Read(%s) status=0x%08x", *path, uint32(status))
 		}
-		fmt.Printf("read: path=%s offset=%d eof=%v bytes=%d\n", handle.Info.Path, cfg.Offset, eof, len(data))
+		fmt.Printf("read: path=%s offset=%d eof=%v bytes=%d\n", handle.Info.Path, *offset, eof, len(data))
 		fmt.Printf("hex=%s\n", hex.EncodeToString(data))
 		fmt.Printf("text=%q\n", string(data))
 	case "materialize":
-		stats, err := materialize.New(mount, cfg.Length, cfg.MaxEntries).Sync(context.Background(), cfg.Path, cfg.LocalPath)
+		stats, err := materialize.New(mount, uint32(*length), uint32(*maxEntries)).Sync(context.Background(), *path, *localPath)
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("materialize: remote=%s local=%s directories=%d files=%d bytes=%d\n", cfg.Path, cfg.LocalPath, stats.Directories, stats.Files, stats.Bytes)
+		fmt.Printf("materialize: remote=%s local=%s directories=%d files=%d bytes=%d\n", *path, *localPath, stats.Directories, stats.Files, stats.Bytes)
 	case "mount":
-		host := winfsp.NewHost(winfsp.HostConfig{MountPoint: cfg.MountPoint, VolumePrefix: cfg.VolumePrefix, Backend: cfg.HostBackend}, adapter)
-		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		host := winfsp.NewHost(winfsp.HostConfig{MountPoint: *mountPoint, VolumePrefix: *volumePrefix, Backend: *hostBackend}, adapter)
+		signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		if err := cli.RunWithHeartbeat(ctx, host.Run); err != nil {
+		ctx, cancel := context.WithCancel(signalCtx)
+		maintenanceErr := make(chan error, 1)
+		watchErr := make(chan error, 1)
+		go func() {
+			err := cli.MaintainSession(ctx, clientcore.MaintenanceOptions{
+				AuthToken: *token,
+				OnRecovered: func(report clientcore.RecoveryReport) error {
+					mount.ApplyRecovery(report)
+					return nil
+				},
+			})
+			maintenanceErr <- err
+			if err != nil {
+				cancel()
+			}
+		}()
+		go func() {
+			watchErr <- cli.MaintainWatch(ctx, clientcore.WatchOptions{
+				NodeID:    cli.RootNodeID,
+				Recursive: true,
+				OnEvents: func(events []protocol.WatchEvent) error {
+					mount.InvalidateEvents(events)
+					return nil
+				},
+				OnResync: func(protocol.ResyncResp) error {
+					mount.InvalidateAll()
+					return nil
+				},
+			})
+		}()
+		hostErr := host.Run(ctx)
+		cancel()
+		maintErr := <-maintenanceErr
+		watchLoopErr := <-watchErr
+		if hostErr != nil {
+			log.Fatal(hostErr)
+		}
+		if maintErr != nil {
+			log.Fatal(maintErr)
+		}
+		if watchLoopErr != nil {
+			log.Fatal(watchLoopErr)
+		}
+		if err := signalCtx.Err(); err != nil && err != context.Canceled {
 			log.Fatal(err)
 		}
 	default:

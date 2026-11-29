@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Id="nimeia.DeveloperMount"
+    Name="Developer Mount"
+    Manufacturer="$(var.Publisher)"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="{F8D61816-4D3E-4EB8-B641-433450510F0D}"
+    Language="2052"
+    Codepage="936"
+    Scope="perUser"
+    InstallerVersion="500">
+
+    <SummaryInformation
+      Description="Developer Mount Windows desktop client"
+      Manufacturer="$(var.Publisher)"
+      Codepage="936" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <MajorUpgrade
+      DowngradeErrorMessage="已安装更高版本的 Developer Mount。"
+      Schedule="afterInstallInitialize" />
+
+    <Icon Id="DeveloperMount.ico" SourceFile="$(var.SourceRoot)\assets\branding\DeveloperMount.ico" />
+    <Property Id="ARPPRODUCTICON" Value="DeveloperMount.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/nimeia/net-drive/issues" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/nimeia/net-drive" />
+    <Property Id="ARPCOMMENTS" Value="Mount remote development workspaces as Windows drive letters." />
+    <Property Id="WINDOWSBUILDNUMBER" Secure="yes">
+      <RegistrySearch
+        Id="WindowsBuildNumberSearch"
+        Root="HKLM"
+        Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        Name="CurrentBuildNumber"
+        Type="raw"
+        Bitness="always64" />
+    </Property>
+    <Launch
+      Condition="Installed OR (WINDOWSBUILDNUMBER &gt;= 19045)"
+      Message="Developer Mount 需要 Windows 10 22H2（内部版本 19045）或更高版本。" />
+
+    <StandardDirectory Id="PerUserProgramFilesFolder">
+      <Directory Id="INSTALLFOLDER" Name="Developer Mount">
+        <Component Id="DeveloperMountApplication" Guid="{6B5120A9-D471-40CE-9700-C31776D102F2}" Bitness="always64">
+          <File
+            Id="DeveloperMountExecutable"
+            Source="$(var.BinDir)\DeveloperMount.exe"
+            KeyPath="no">
+            <Shortcut
+              Id="DeveloperMountStartMenuShortcut"
+              Directory="DeveloperMountProgramsFolder"
+              Name="Developer Mount"
+              Description="Mount remote development workspaces as Windows drive letters"
+              WorkingDirectory="INSTALLFOLDER"
+              Icon="DeveloperMount.ico" />
+          </File>
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\Microsoft\Windows\CurrentVersion\Run"
+            Name="DeveloperMount"
+            Type="string"
+            Value="" />
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\nimeia\DeveloperMount\Components"
+            Name="Application"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+          <RemoveFolder Id="RemoveDeveloperMountInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+          <RemoveFolder Id="RemovePerUserProgramsRoot" Directory="PerUserProgramFilesFolder" On="uninstall" />
+        </Component>
+        <Component Id="DeveloperMountWinFspHostComponent" Guid="{2414C3D6-E52C-414C-9F22-2CF15EED411E}" Bitness="always64">
+          <File
+            Id="DeveloperMountWinFspHost"
+            Source="$(var.BinDir)\devmount-winfsp.exe"
+            KeyPath="no" />
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\nimeia\DeveloperMount\Components"
+            Name="WinFspHost"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+        <Component Id="DeveloperMountDocumentation" Guid="{59D3C1A7-9A7B-4A44-B196-30D28A02477D}" Bitness="always64">
+          <File
+            Id="DeveloperMountReadme"
+            Source="$(var.SourceRoot)\README.md"
+            KeyPath="no" />
+          <File
+            Id="DeveloperMountThirdPartyNotices"
+            Source="$(var.SourceRoot)\THIRD-PARTY-NOTICES.md" />
+          <File
+            Id="DeveloperMountThirdPartyLicenses"
+            Source="$(var.SourceRoot)\THIRD-PARTY-LICENSES.txt" />
+          <File
+            Id="DeveloperMountCgofuseLicense"
+            Source="$(var.SourceRoot)\third_party\cgofuse\LICENSE.txt"
+            Name="CGOFUSE-LICENSE.txt" />
+          <File
+            Id="DeveloperMountCgofuseNotice"
+            Source="$(var.SourceRoot)\third_party\cgofuse\NOTICE.md"
+            Name="CGOFUSE-NOTICE.md" />
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\nimeia\DeveloperMount\Components"
+            Name="Documentation"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="DeveloperMountProgramsFolder" Name="Developer Mount">
+        <Component Id="DeveloperMountProgramsFolderCleanup" Guid="*" Bitness="always64">
+          <RemoveFolder Id="RemoveDeveloperMountProgramsFolder" On="uninstall" />
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\nimeia\DeveloperMount"
+            Name="Installed"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="DeveloperMountFeature" Title="Developer Mount" Level="1">
+      <ComponentRef Id="DeveloperMountApplication" />
+      <ComponentRef Id="DeveloperMountWinFspHostComponent" />
+      <ComponentRef Id="DeveloperMountDocumentation" />
+      <ComponentRef Id="DeveloperMountProgramsFolderCleanup" />
+    </Feature>
+  </Package>
+</Wix>

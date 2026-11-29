@@ -7,7 +7,7 @@ func (c *Client) RecoverHandles(handles []protocol.RecoverHandleSpec) (protocol.
 	if err != nil {
 		return protocol.RecoverHandlesResp{}, err
 	}
-	c.applyRecoveredHandles(resp.Handles)
+	c.applyRecoveredHandlesWithSpecs(resp.Handles, handles)
 	return resp, nil
 }
 
@@ -16,13 +16,7 @@ func (c *Client) RevalidateNodes(nodeIDs []uint64) (protocol.RevalidateResp, err
 	if err != nil {
 		return protocol.RevalidateResp{}, err
 	}
-	tracked := make([]uint64, 0, len(resp.Entries))
-	for _, entry := range resp.Entries {
-		if entry.Exists {
-			tracked = append(tracked, entry.NodeID, entry.Entry.ParentNodeID)
-		}
-	}
-	c.trackNodeIDs(tracked...)
+	c.applyRevalidatedNodes(resp.Entries)
 	return resp, nil
 }
 
@@ -31,6 +25,15 @@ func (c *Client) ResubscribeWatches(watches []protocol.ResubscribeSpec) (protoco
 	if err != nil {
 		return protocol.ResubscribeResp{}, err
 	}
-	c.applyResubscribedWatches(resp.Watches)
+	c.applyResubscribedWatchesWithSpecs(resp.Watches, watches)
+	return resp, nil
+}
+
+func (c *Client) RecoverDirCursors(cursors []protocol.RecoverDirCursorSpec) (protocol.RecoverDirCursorsResp, error) {
+	resp, err := requestDecode[protocol.RecoverDirCursorsResp](c, protocol.ChannelRecovery, protocol.OpcodeRecoverDirCursorsReq, protocol.RecoverDirCursorsReq{Cursors: cursors})
+	if err != nil {
+		return protocol.RecoverDirCursorsResp{}, err
+	}
+	c.applyRecoveredDirCursors(resp.Cursors)
 	return resp, nil
 }

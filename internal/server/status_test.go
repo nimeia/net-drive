@@ -37,22 +37,18 @@ func TestSnapshotStatusUsesBackendRootAndUptime(t *testing.T) {
 	if len(status.Capabilities) == 0 {
 		t.Fatalf("expected non-empty capabilities")
 	}
-	foundControlLatency := false
-	foundFaultObserver := false
+	found := map[string]bool{}
 	for _, cap := range status.Capabilities {
-		if cap == "control-op-latency" {
-			foundControlLatency = true
-		}
-		if cap == "fault-log-observer" {
-			foundFaultObserver = true
-		}
+		found[cap] = true
 	}
-	if !foundControlLatency || !foundFaultObserver {
-		t.Fatalf("capabilities = %v, want control-op-latency and fault-log-observer", status.Capabilities)
+	for _, cap := range []string{"writable-mount", "tls", "control-op-latency", "fault-log-observer", "runtime-snapshot"} {
+		if !found[cap] {
+			t.Fatalf("capabilities = %v, missing %s", status.Capabilities, cap)
+		}
 	}
 }
 
-func TestStatusHandlerHealthzStatusAndRuntimez(t *testing.T) {
+func TestStatusHandlerHealthzAndStatus(t *testing.T) {
 	root := t.TempDir()
 	s := New("127.0.0.1:9001")
 	s.RootPath = root
@@ -60,10 +56,11 @@ func TestStatusHandlerHealthzStatusAndRuntimez(t *testing.T) {
 	s.StartedAt = time.Now().Add(-30 * time.Second)
 	backend, err := newMetadataBackend(root)
 	if err != nil {
-		t.Fatalf("newMetadataBackend() error = %v", err)
+		t.Fatal(err)
 	}
 	s.Backend = backend
-	s.Journal = newJournalBroker(backend, time.Now, s.JournalRetention)
+	s.Journal = newJournalBroker(backend, time.Now, 64)
+	s.running.Store(true)
 	if _, err := backend.GetAttr(backend.RootNodeID()); err != nil {
 		t.Fatalf("GetAttr(root) error = %v", err)
 	}
@@ -100,6 +97,22 @@ func TestStatusHandlerHealthzStatusAndRuntimez(t *testing.T) {
 	if status.Name != "devmount-server" || status.Addr != s.Addr || status.JournalRetention != s.JournalRetention {
 		t.Fatalf("status = %+v", status)
 	}
+	if !status.Runtime.Running || status.Runtime.Nodes == 0 {
+		t.Fatalf("status runtime = %+v", status.Runtime)
+	}
+
+	s.running.Store(false)
+	unhealthyRec := httptest.NewRecorder()
+	h.ServeHTTP(unhealthyRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if unhealthyRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unhealthy /healthz status = %d", unhealthyRec.Code)
+	}
+
+	methodRec := httptest.NewRecorder()
+	h.ServeHTTP(methodRec, httptest.NewRequest(http.MethodPost, "/status", nil))
+	if methodRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /status code = %d", methodRec.Code)
+	}
 
 	runtimeReq := httptest.NewRequest(http.MethodGet, "/runtimez", nil)
 	runtimeRec := httptest.NewRecorder()
@@ -122,5 +135,11 @@ func TestStatusHandlerHealthzStatusAndRuntimez(t *testing.T) {
 	}
 	if runtimeSnap.Faults.Logged != 0 || runtimeSnap.Faults.SuppressedEOF != 0 {
 		t.Fatalf("runtime snapshot fault counters = %+v, want zero-value before fault traffic", runtimeSnap.Faults)
+	}
+
+	runtimeMethod := httptest.NewRecorder()
+	h.ServeHTTP(runtimeMethod, httptest.NewRequest(http.MethodPost, "/runtimez", nil))
+	if runtimeMethod.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /runtimez code = %d", runtimeMethod.Code)
 	}
 }

@@ -81,7 +81,7 @@ func connectScenarioClient(t *testing.T, addr, clientInstanceID string) *client.
 		_ = cli.Close()
 		t.Fatalf("Hello(%s) error = %v", clientInstanceID, err)
 	}
-	if _, err := cli.Auth("devmount-dev-token"); err != nil {
+	if _, err := cli.Auth(testAuthToken); err != nil {
 		_ = cli.Close()
 		t.Fatalf("Auth(%s) error = %v", clientInstanceID, err)
 	}

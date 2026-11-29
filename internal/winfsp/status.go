@@ -1,7 +1,9 @@
 package winfsp
 
 import (
+	"developer-mount/internal/clientcore"
 	"developer-mount/internal/mountcore"
+	"developer-mount/internal/protocol"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,14 +13,17 @@ type NTStatus uint32
 type ErrorCode string
 
 const (
-	StatusSuccess            NTStatus = 0x00000000
-	StatusObjectNameNotFound NTStatus = 0xC0000034
-	StatusObjectPathNotFound NTStatus = 0xC000003A
-	StatusAccessDenied       NTStatus = 0xC0000022
-	StatusInvalidHandle      NTStatus = 0xC0000008
-	StatusFileIsADirectory   NTStatus = 0xC00000BA
-	StatusNotADirectory      NTStatus = 0xC0000103
-	StatusInternalError      NTStatus = 0xC00000E5
+	StatusSuccess             NTStatus = 0x00000000
+	StatusObjectNameNotFound  NTStatus = 0xC0000034
+	StatusObjectPathNotFound  NTStatus = 0xC000003A
+	StatusObjectNameCollision NTStatus = 0xC0000035
+	StatusAccessDenied        NTStatus = 0xC0000022
+	StatusInvalidHandle       NTStatus = 0xC0000008
+	StatusFileIsADirectory    NTStatus = 0xC00000BA
+	StatusNotADirectory       NTStatus = 0xC0000103
+	StatusDirectoryNotEmpty   NTStatus = 0xC0000101
+	StatusNotSupported        NTStatus = 0xC00000BB
+	StatusInternalError       NTStatus = 0xC00000E5
 )
 const (
 	CodeOK                 ErrorCode = "winfsp.ok"
@@ -42,11 +47,36 @@ func mapError(err error) NTStatus {
 		return StatusFileIsADirectory
 	case errors.Is(err, mountcore.ErrNotDirectory):
 		return StatusNotADirectory
+	case errors.Is(err, mountcore.ErrReadOnly):
+		return StatusAccessDenied
+	case errors.Is(err, mountcore.ErrUnsupported):
+		return StatusNotSupported
+	}
+	var protocolErr *clientcore.ProtocolError
+	if errors.As(err, &protocolErr) {
+		switch protocolErr.Code {
+		case protocol.ErrNotFound:
+			return StatusObjectNameNotFound
+		case protocol.ErrAlreadyExists:
+			return StatusObjectNameCollision
+		case protocol.ErrNotDir:
+			return StatusNotADirectory
+		case protocol.ErrIsDir:
+			return StatusFileIsADirectory
+		case protocol.ErrInvalidHandle:
+			return StatusInvalidHandle
+		case protocol.ErrDirectoryNotEmpty:
+			return StatusDirectoryNotEmpty
+		case protocol.ErrAccessDenied, protocol.ErrAuthRequired:
+			return StatusAccessDenied
+		}
 	}
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "ERR_NOT_FOUND") || strings.Contains(msg, "not found"):
 		return StatusObjectNameNotFound
+	case strings.Contains(msg, "ERR_ALREADY_EXISTS") || strings.Contains(msg, "already exists"):
+		return StatusObjectNameCollision
 	case strings.Contains(msg, "ERR_NOT_DIR"):
 		return StatusNotADirectory
 	case strings.Contains(msg, "ERR_IS_DIR"):

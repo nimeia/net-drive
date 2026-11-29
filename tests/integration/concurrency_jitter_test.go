@@ -41,7 +41,7 @@ func TestMultiClientConcurrentCreateWriteRenameAndWatch(t *testing.T) {
 				errCh <- fmt.Errorf("client-%d Hello(): %w", i, err)
 				return
 			}
-			if _, err := cli.Auth("devmount-dev-token"); err != nil {
+			if _, err := cli.Auth(testAuthToken); err != nil {
 				errCh <- fmt.Errorf("client-%d Auth(): %w", i, err)
 				return
 			}

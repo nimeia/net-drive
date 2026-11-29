@@ -1,42 +1,40 @@
-# Windows-first Architecture
+# Windows-first architecture
 
 ## Goal
 
-Deliver a Windows-first, editor-optimized remote filesystem whose user-visible behavior is as close as practical to local storage for development workloads.
+Deliver a Windows-first, editor-optimized remote filesystem whose visible behavior is close to local storage for development workloads.
 
 ## Layering
 
 ```text
-Windows Apps (VS Code / Git / Terminal)
+Windows applications (editors, Git, terminals)
         |
-      WinFsp   <- future mount adapter
+WinFsp runtime and Cgofuse host
         |
-   Local VFS Core
+Writable mount core
         |
-   Protocol Client
+Recovering protocol client
         |
-   TCP placeholder transport (current implementation)
+Bounded TCP transport (optional TLS)
         |
-   Server Runtime
+Authenticated server runtime
         |
-   Local filesystem backend
+Workspace backend, caches, journal, external watcher
 ```
 
-## Current status
+## Current implementation
 
-The repository currently includes:
-- protocol client/server bring-up
-- metadata and data read/write baseline
-- pull-based watcher/journal baseline
-- recovery and reconnect baseline
-- editor-focused cache/prefetch optimizations
-- productization helpers: config, status endpoints, audit log, build/package scripts
+- The real Windows mount host uses pinned Cgofuse v1.6.0 source and its no-CGO WinFsp loader.
+- `internal/mountcore` owns normalized paths, local handles, writable flows, and client-side cache invalidation.
+- `internal/clientcore` owns serialized RPC, heartbeat, reconnect/resume, handle recovery, node revalidation, and watch resubscription.
+- The server binds every session-scoped object to its owner, enforces request bounds, prevents workspace path escape, and maps safe protocol errors.
+- Windows-specific backend helpers provide share-compatible opens and atomic replacement.
+- A bounded workspace scanner feeds external changes into the journal; clients poll, acknowledge, and resync when needed.
+- Optional TLS protects non-loopback traffic. Health/status stay loopback-only, and JSONL audits omit request payloads.
 
-## Engineering choices
+## Deliberate boundaries
 
-- Go is used for the current protocol/server/client bring-up to maximize iteration speed and testability.
-- Wire contracts remain transport-agnostic so a later QUIC transport can replace the TCP placeholder.
-- WinFsp integration remains deferred until control-plane, filesystem semantics, and recovery contracts are stable.
-- Iter 13 introduces `internal/clientcore` as the reusable client runtime boundary that the future WinFsp adapter will depend on instead of the earlier demo-only client package.
-- Iter 14 adds `internal/mountcore`, `internal/platform/windows`, `internal/winfsp/adapter`, and a `cmd/devmount-winfsp` smoke CLI to validate the read-only mount path before bringing in a concrete WinFsp callback binding.
-- Iter 15 adds `internal/winfsp` callback mapping, NTSTATUS translation, and Windows-only host build tags so the callback layer can compile for Windows without breaking Linux/macOS development.
+- Watch changes are pulled from a sequence journal instead of pushed on a second transport stream.
+- Lease/oplock invalidation is not negotiated.
+- Recovery reopens known handles and preserves delete-on-close intent, but it does not replay unacknowledged application writes.
+- An actual drive-letter smoke needs WinFsp installed on the executing Windows host.

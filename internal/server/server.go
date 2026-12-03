@@ -41,6 +41,7 @@ type Server struct {
 	Control          *controlObserver
 	Faults           *faultLogObserver
 	TLSConfig        *tls.Config
+	OnServe          func(addr string)
 	WatchInterval    time.Duration
 	WatchMaxEntries  int
 	MaxConnections   int
@@ -130,6 +131,9 @@ func (s *Server) Serve(ln net.Listener) error {
 	}()
 	log.Printf("devmount server listening on %s root=%s", ln.Addr(), s.Backend.rootPath)
 	_ = s.audit("server", "listen", "success", 0, 0, "", map[string]any{"addr": ln.Addr().String(), "root": s.Backend.rootPath})
+	if s.OnServe != nil {
+		s.OnServe(ln.Addr().String())
+	}
 	for {
 		conn, err := ln.Accept()
 		if err != nil {

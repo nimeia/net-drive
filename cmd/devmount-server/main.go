@@ -1,12 +1,15 @@
 package main
 
 import (
-	"developer-mount/internal/server"
+	"context"
 	"flag"
 	"log"
 	"net/http"
 	"os"
 	"time"
+
+	"developer-mount/internal/schedule"
+	"developer-mount/internal/server"
 )
 
 func main() {
@@ -18,6 +21,9 @@ func main() {
 	auditLog := flag.String("audit-log", "", "audit log path override")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file override")
 	tlsKey := flag.String("tls-key", "", "TLS private key file override")
+	scheduleAddr := flag.String("schedule-addr", "", "scheduling service address")
+	workspaceID := flag.String("workspace-id", "", "workspace id registered with the scheduling service")
+	relayCredential := flag.String("relay-credential", "", "relay registration credential; must differ from the mount token")
 	flag.Parse()
 	srv := server.New("127.0.0.1:17890")
 	cfg := server.ServerConfig{}
@@ -89,6 +95,38 @@ func main() {
 				log.Printf("status server exited: %v", err)
 			}
 		}()
+	}
+	if *scheduleAddr != "" || *workspaceID != "" || *relayCredential != "" {
+		if *scheduleAddr == "" || *workspaceID == "" || *relayCredential == "" {
+			log.Fatal("-schedule-addr, -workspace-id, and -relay-credential must be set together")
+		}
+		if *relayCredential == srv.AuthToken {
+			log.Fatal("relay credential must not equal the mount token")
+		}
+		sched := *scheduleAddr
+		id := *workspaceID
+		cred := *relayCredential
+		srv.OnServe = func(addr string) {
+			go func() {
+				for {
+					endpoint, err := schedule.ServeWorkspace(context.Background(), schedule.JoinConfig{
+						SchedAddr:   sched,
+						WorkspaceID: id,
+						Credential:  cred,
+						BridgeAddr:  addr,
+					})
+					if err != nil {
+						log.Printf("workspace registration failed: %v", err)
+						time.Sleep(time.Second)
+						continue
+					}
+					log.Printf("workspace %s registered with %s", id, sched)
+					<-endpoint.Done()
+					log.Printf("workspace registration ended")
+					time.Sleep(time.Second)
+				}
+			}()
+		}
 	}
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)

@@ -52,6 +52,7 @@ Copy-Item -Path (Join-Path $frontendSource "*") -Destination $frontendEmbedFull 
 
 $targets = @(
     @{ Name = "devmount-server.exe"; Package = "./cmd/devmount-server" },
+    @{ Name = "devmount-schedule.exe"; Package = "./cmd/devmount-schedule" },
     @{ Name = "devmount-client.exe"; Package = "./cmd/devmount-client" },
     @{ Name = "devmount-winfsp.exe"; Package = "./cmd/devmount-winfsp" },
     @{ Name = "devmount-client-win32.exe"; Package = "./cmd/devmount-client-win32"; Ldflags = "-H windowsgui" },

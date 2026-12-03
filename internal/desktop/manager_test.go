@@ -63,9 +63,12 @@ func TestValidateWorkspaceRejectsUnsafeInput(t *testing.T) {
 }
 
 func TestSanitizeWorkspaceRemovesToken(t *testing.T) {
-	config := sanitizeWorkspace(WorkspaceConfig{Token: "secret", Name: "devmount"})
+	config := sanitizeWorkspace(WorkspaceConfig{Token: "secret", RelayCredential: "relay-secret", Name: "devmount"})
 	if config.Token != "" {
 		t.Fatalf("Token = %q, want empty", config.Token)
+	}
+	if config.RelayCredential != "" {
+		t.Fatalf("RelayCredential = %q, want empty", config.RelayCredential)
 	}
 	if config.Name != "devmount" {
 		t.Fatalf("Name = %q, want devmount", config.Name)

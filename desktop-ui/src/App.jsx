@@ -145,6 +145,9 @@ const DEFAULT_WORKSPACE = {
   tlsInsecure: false,
   drive: "V",
   readOnly: false,
+  scheduleAddr: "",
+  workspaceId: "",
+  relayCredential: "",
 };
 
 function uiMountState(state) {
@@ -1328,6 +1331,9 @@ function WorkspaceWizard({
     tlsInsecure: false,
     drive: "V",
     readOnly: false,
+    scheduleAddr: "",
+    workspaceId: "",
+    relayCredential: "",
   });
   const firstField = useRef(null);
 
@@ -1461,6 +1467,32 @@ function WorkspaceWizard({
                   onChange={(event) => updateField("address", event.target.value)}
                   placeholder="host:port"
                 />
+              </label>
+              <label className="form-field">
+                <span>调度地址</span>
+                <input
+                  value={form.scheduleAddr}
+                  onChange={(event) => updateField("scheduleAddr", event.target.value)}
+                  placeholder="可选：host:port"
+                />
+              </label>
+              <label className="form-field">
+                <span>工作区标识</span>
+                <input
+                  value={form.workspaceId}
+                  onChange={(event) => updateField("workspaceId", event.target.value)}
+                  placeholder="跨网连接时使用"
+                />
+              </label>
+              <label className="form-field form-field--wide">
+                <span>中转凭据</span>
+                <input
+                  type="password"
+                  value={form.relayCredential}
+                  onChange={(event) => updateField("relayCredential", event.target.value)}
+                  autoComplete="off"
+                />
+                <small>仅用于工作区注册，不会当作挂载令牌，也不会由客户端发送。</small>
               </label>
               <label className="form-field form-field--wide">
                 <span>远程工作区</span>
@@ -1765,6 +1797,8 @@ export function App() {
             ...current,
             ...state.status.workspace,
             token: state.status.workspace.token || current.token,
+            relayCredential:
+              state.status.workspace.relayCredential || current.relayCredential,
           }));
         }
       } catch (error) {

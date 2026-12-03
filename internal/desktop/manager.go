@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 
 	"developer-mount/internal/buildinfo"
 	"developer-mount/internal/clientcore"
+	"developer-mount/internal/schedule"
 )
 
 const (
@@ -25,7 +27,12 @@ const (
 	maxLogLines    = 240
 )
 
-var applyLaunchAtLoginSetting = applyLaunchAtLogin
+var (
+	applyLaunchAtLoginSetting = applyLaunchAtLogin
+	lookupWinFsp              = winFspPath
+	lookupDriveFree           = driveAvailable
+	lookupMountPoint          = mountPointExists
+)
 
 type WorkspaceConfig struct {
 	Name             string `json:"name"`
@@ -39,6 +46,9 @@ type WorkspaceConfig struct {
 	Drive            string `json:"drive"`
 	ReadOnly         bool   `json:"readOnly"`
 	ClientInstanceID string `json:"clientInstanceId,omitempty"`
+	ScheduleAddr     string `json:"scheduleAddr,omitempty"`
+	WorkspaceID      string `json:"workspaceId,omitempty"`
+	RelayCredential  string `json:"relayCredential,omitempty"`
 }
 
 type CheckResult struct {
@@ -101,6 +111,8 @@ type Manager struct {
 	sensitiveValues []string
 	preferences     Preferences
 	preferencePath  string
+	tunnel          *schedule.Endpoint
+	extraEnv        []string
 }
 
 func NewManager(mountBinary string) *Manager {
@@ -189,8 +201,8 @@ func (m *Manager) SavePreferences(preferences Preferences) error {
 func (m *Manager) Check(config WorkspaceConfig) (CheckResult, error) {
 	config = normalizeWorkspace(config)
 	result := CheckResult{
-		WinFspReady:    winFspPath() != "",
-		DriveAvailable: driveAvailable(config.Drive),
+		WinFspReady:    lookupWinFsp() != "",
+		DriveAvailable: lookupDriveFree(config.Drive),
 	}
 	if err := validateWorkspace(config); err != nil {
 		result.Message = err.Error()
@@ -207,7 +219,16 @@ func (m *Manager) Check(config WorkspaceConfig) (CheckResult, error) {
 		return result, err
 	}
 
-	client := clientcore.New(config.Address)
+	dialAddr, endpoint, err := m.openScheduledEndpoint(config)
+	if err != nil {
+		result.Message = err.Error()
+		return result, err
+	}
+	if endpoint != nil {
+		defer endpoint.Close()
+	}
+
+	client := clientcore.New(dialAddr)
 	client.DialTimeout = 5 * time.Second
 	client.RequestTimeout = 5 * time.Second
 	if config.TLS {
@@ -284,32 +305,30 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 	if err != nil {
 		return m.Status(), err
 	}
+	dialAddr, endpoint, err := m.openScheduledEndpoint(config)
+	if err != nil {
+		return m.Status(), err
+	}
+	kept := false
+	if endpoint != nil {
+		defer func() {
+			if !kept {
+				_ = endpoint.Close()
+			}
+		}()
+	}
 
 	m.mu.Lock()
 	if m.cmd != nil {
 		m.mu.Unlock()
 		return m.Status(), errors.New("已有工作区正在挂载")
 	}
-	args := []string{
-		"-addr", config.Address,
-		"-client-instance", "developer-mount-ui",
-		"-op", "mount",
-		"-mount-point", config.Drive + ":",
-	}
-	if config.ReadOnly {
-		args = append(args, "-read-only")
-	}
-	if config.TLSCA != "" {
-		args = append(args, "-tls-ca", config.TLSCA)
-	}
-	if config.TLSServerName != "" {
-		args = append(args, "-tls-server-name", config.TLSServerName)
-	}
-	if config.TLSInsecure {
-		args = append(args, "-tls-insecure-skip-verify")
-	}
+	args := mountCommandArgs(config, dialAddr)
 	command := exec.Command(binary, args...)
 	command.Env = append(os.Environ(), "DEVMOUNT_AUTH_TOKEN="+config.Token)
+	if len(m.extraEnv) > 0 {
+		command.Env = append(command.Env, m.extraEnv...)
+	}
 	configureBackgroundCommand(command)
 	stdout, stdoutErr := command.StdoutPipe()
 	stderr, stderrErr := command.StderrPipe()
@@ -323,6 +342,7 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 	m.lastError = ""
 	m.logs = nil
 	m.addSensitiveValue(config.Token)
+	m.addSensitiveValue(config.RelayCredential)
 	m.stopping = false
 	m.done = make(chan struct{})
 	done := m.done
@@ -334,6 +354,8 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 		m.mu.Unlock()
 		return m.Status(), fmt.Errorf("启动挂载进程: %w", err)
 	}
+	m.tunnel = endpoint
+	kept = true
 	m.mu.Unlock()
 
 	go m.captureOutput(stdout)
@@ -347,13 +369,14 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 	for {
 		select {
 		case <-done:
+			m.closeTunnel()
 			status := m.Status()
 			if status.LastError == "" {
 				status.LastError = "挂载进程已退出"
 			}
 			return status, errors.New(status.LastError)
 		case <-ticker.C:
-			if mountPointExists(config.Drive) {
+			if lookupMountPoint(config.Drive) {
 				m.mu.Lock()
 				if m.cmd == command {
 					m.state = "mounted"
@@ -363,12 +386,14 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 			}
 		case <-deadline.C:
 			_ = command.Process.Kill()
+			m.closeTunnel()
 			return m.Status(), fmt.Errorf("等待 %s: 挂载超时", config.Drive)
 		}
 	}
 }
 
 func (m *Manager) Unmount() (MountStatus, error) {
+	m.closeTunnel()
 	m.mu.Lock()
 	command := m.cmd
 	done := m.done
@@ -411,7 +436,7 @@ func (m *Manager) Status() MountStatus {
 		Workspace:   m.workspace,
 		StartedAt:   formatTime(m.startedAt),
 		LastError:   m.lastError,
-		WinFspReady: winFspPath() != "",
+		WinFspReady: lookupWinFsp() != "",
 		Logs:        logs,
 	}
 }
@@ -420,7 +445,7 @@ func (m *Manager) Diagnostics() Diagnostics {
 	return Diagnostics{
 		Version:     buildinfo.Version,
 		Status:      m.Status(),
-		WinFspPath:  winFspPath(),
+		WinFspPath:  lookupWinFsp(),
 		MountBinary: m.mountBinaryPath(),
 		GoVersion:   runtime.Version(),
 		OS:          runtime.GOOS,
@@ -533,6 +558,9 @@ func normalizeWorkspace(config WorkspaceConfig) WorkspaceConfig {
 	config.Drive = strings.ToUpper(strings.TrimSuffix(strings.TrimSpace(config.Drive), ":"))
 	config.TLSCA = strings.TrimSpace(config.TLSCA)
 	config.TLSServerName = strings.TrimSpace(config.TLSServerName)
+	config.ScheduleAddr = strings.TrimSpace(config.ScheduleAddr)
+	config.WorkspaceID = strings.TrimSpace(config.WorkspaceID)
+	config.RelayCredential = strings.TrimSpace(config.RelayCredential)
 	if config.Name == "" {
 		config.Name = "devmount"
 	}
@@ -550,6 +578,7 @@ func normalizeWorkspace(config WorkspaceConfig) WorkspaceConfig {
 
 func sanitizeWorkspace(config WorkspaceConfig) WorkspaceConfig {
 	config.Token = ""
+	config.RelayCredential = ""
 	return config
 }
 
@@ -559,6 +588,14 @@ func validateWorkspace(config WorkspaceConfig) error {
 	}
 	if _, _, err := net.SplitHostPort(config.Address); err != nil {
 		return fmt.Errorf("服务器地址必须使用 host:port 格式: %w", err)
+	}
+	if config.ScheduleAddr != "" || config.WorkspaceID != "" {
+		if config.ScheduleAddr == "" || config.WorkspaceID == "" {
+			return errors.New("调度地址和工作区标识需要同时填写")
+		}
+		if _, _, err := net.SplitHostPort(config.ScheduleAddr); err != nil {
+			return fmt.Errorf("调度地址必须使用 host:port 格式: %w", err)
+		}
 	}
 	if config.Token == "" {
 		return errors.New("请输入认证令牌")
@@ -570,6 +607,60 @@ func validateWorkspace(config WorkspaceConfig) error {
 		return errors.New("仅在启用 TLS 时才能跳过证书验证")
 	}
 	return nil
+}
+
+func mountCommandArgs(config WorkspaceConfig, dialAddr string) []string {
+	args := []string{
+		"-addr", dialAddr,
+		"-client-instance", "developer-mount-ui",
+		"-op", "mount",
+		"-mount-point", config.Drive + ":",
+	}
+	if config.ReadOnly {
+		args = append(args, "-read-only")
+	}
+	if config.TLSCA != "" {
+		args = append(args, "-tls-ca", config.TLSCA)
+	}
+	if config.TLSServerName != "" {
+		args = append(args, "-tls-server-name", config.TLSServerName)
+	}
+	if config.TLSInsecure {
+		args = append(args, "-tls-insecure-skip-verify")
+	}
+	return args
+}
+
+func usesSchedule(config WorkspaceConfig) bool {
+	return config.ScheduleAddr != "" && config.WorkspaceID != ""
+}
+
+func (m *Manager) openScheduledEndpoint(config WorkspaceConfig) (string, *schedule.Endpoint, error) {
+	if !usesSchedule(config) {
+		return config.Address, nil, nil
+	}
+	endpoint, err := schedule.OpenLocalEndpoint(context.Background(), schedule.JoinConfig{
+		SchedAddr:   config.ScheduleAddr,
+		WorkspaceID: config.WorkspaceID,
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("连接调度服务失败: %w", err)
+	}
+	if _, _, err := net.SplitHostPort(endpoint.Addr); err != nil {
+		_ = endpoint.Close()
+		return "", nil, fmt.Errorf("本地端点地址无效: %w", err)
+	}
+	return endpoint.Addr, endpoint, nil
+}
+
+func (m *Manager) closeTunnel() {
+	m.mu.Lock()
+	endpoint := m.tunnel
+	m.tunnel = nil
+	m.mu.Unlock()
+	if endpoint != nil {
+		_ = endpoint.Close()
+	}
 }
 
 func driveAvailable(drive string) bool {

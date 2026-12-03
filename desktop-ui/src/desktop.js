@@ -40,7 +40,7 @@ export async function mountWorkspace(config) {
     await delay(1100);
     return {
       state: "mounted",
-      workspace: { ...config, token: "" },
+      workspace: { ...config, token: "", relayCredential: "" },
       winFspReady: true,
       logs: [],
     };

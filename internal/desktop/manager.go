@@ -232,7 +232,7 @@ func (m *Manager) Check(config WorkspaceConfig) (CheckResult, error) {
 	client.DialTimeout = 5 * time.Second
 	client.RequestTimeout = 5 * time.Second
 	if config.TLS {
-		tlsConfig, err := clientcore.LoadTLSConfig(config.TLSCA, config.TLSServerName, config.TLSInsecure)
+		tlsConfig, err := clientcore.LoadTLSConfig(config.TLSCA, tlsServerName(config), config.TLSInsecure)
 		if err != nil {
 			result.Message = err.Error()
 			return result, err
@@ -619,16 +619,33 @@ func mountCommandArgs(config WorkspaceConfig, dialAddr string) []string {
 	if config.ReadOnly {
 		args = append(args, "-read-only")
 	}
+	serverName := config.TLSServerName
+	if config.TLS && serverName == "" {
+		serverName = tlsServerName(config)
+	}
 	if config.TLSCA != "" {
 		args = append(args, "-tls-ca", config.TLSCA)
 	}
-	if config.TLSServerName != "" {
-		args = append(args, "-tls-server-name", config.TLSServerName)
+	if serverName != "" {
+		args = append(args, "-tls-server-name", serverName)
 	}
 	if config.TLSInsecure {
 		args = append(args, "-tls-insecure-skip-verify")
 	}
 	return args
+}
+
+// tlsServerName is the certificate name for this workspace. Scheduled mounts
+// dial a local endpoint, so an empty override uses the host from Address.
+func tlsServerName(config WorkspaceConfig) string {
+	if config.TLSServerName != "" {
+		return config.TLSServerName
+	}
+	host, _, err := net.SplitHostPort(config.Address)
+	if err != nil {
+		return ""
+	}
+	return host
 }
 
 func usesSchedule(config WorkspaceConfig) bool {

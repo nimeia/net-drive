@@ -125,4 +125,7 @@ func TestMountArgumentsUseLocalEndpoint(t *testing.T) {
 	if strings.Contains(string(data), relayCredential) || strings.Contains(string(data), workspaceID) {
 		t.Fatalf("mount arguments include scheduling identity:\n%s", data)
 	}
+	if strings.Contains(string(data), "-tls-") {
+		t.Fatalf("plaintext mount arguments enable TLS:\n%s", data)
+	}
 }

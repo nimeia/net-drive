@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"sort"
 	"sync/atomic"
 	"time"
 )
@@ -138,6 +139,38 @@ func (m *SessionManager) MarkExpiredForCleanup(now time.Time) []uint64 {
 		m.sessions[id] = session
 	}
 	return expired
+}
+
+// SessionInfo is one session for an operator display. It has no credential.
+type SessionInfo struct {
+	ID               uint64
+	ClientInstanceID string
+	State            string
+	ExpiresAt        time.Time
+}
+
+// List returns the current sessions. An active session past its expiry is reported as expired.
+func (m *SessionManager) List(now time.Time) []SessionInfo {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]SessionInfo, 0, len(m.sessions))
+	for _, session := range m.sessions {
+		state := session.State
+		if state == "active" && !now.Before(session.ExpiresAt) {
+			state = "expired"
+		}
+		out = append(out, SessionInfo{
+			ID:               session.ID,
+			ClientInstanceID: session.ClientInstanceID,
+			State:            state,
+			ExpiresAt:        session.ExpiresAt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
 }
 
 func (m *SessionManager) Counts() (total, active int) {

@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -52,6 +53,9 @@ type Server struct {
 	totalRequests    atomic.Uint64
 	errorResponses   atomic.Uint64
 	rejectedConns    atomic.Uint64
+	closing          atomic.Bool
+	lnMu             sync.Mutex
+	ln               net.Listener
 }
 
 type connectionState struct {
@@ -86,6 +90,9 @@ func (s *Server) ListenAndServe() error {
 	if err := s.ValidateConfiguration(); err != nil {
 		return err
 	}
+	if s.closing.Load() {
+		return nil
+	}
 	ln, err := net.Listen("tcp", s.Addr)
 	if err != nil {
 		return err
@@ -97,9 +104,36 @@ func (s *Server) ListenAndServe() error {
 	return s.Serve(ln)
 }
 
+// Close stops the listener passed to Serve or ListenAndServe.
+func (s *Server) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closing.Store(true)
+	s.lnMu.Lock()
+	ln := s.ln
+	s.lnMu.Unlock()
+	if ln == nil {
+		return nil
+	}
+	return ln.Close()
+}
+
+func (s *Server) setListener(ln net.Listener) {
+	s.lnMu.Lock()
+	s.ln = ln
+	s.lnMu.Unlock()
+}
+
 func (s *Server) Serve(ln net.Listener) error {
 	if err := s.ValidateConfiguration(); err != nil {
 		return err
+	}
+	s.setListener(ln)
+	defer s.setListener(nil)
+	if s.closing.Load() {
+		_ = ln.Close()
+		return nil
 	}
 	if s.Backend == nil {
 		backend, err := newMetadataBackend(s.RootPath)

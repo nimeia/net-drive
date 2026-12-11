@@ -6,10 +6,12 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"developer-mount/internal/schedule"
 	"developer-mount/internal/server"
+	"developer-mount/internal/servertui"
 )
 
 func main() {
@@ -24,6 +26,7 @@ func main() {
 	scheduleAddr := flag.String("schedule-addr", "", "scheduling service address")
 	workspaceID := flag.String("workspace-id", "", "workspace id registered with the scheduling service")
 	relayCredential := flag.String("relay-credential", "", "relay registration credential; must differ from the mount token")
+	view := flag.String("view", "auto", "auto, tui, or log")
 	flag.Parse()
 	srv := server.New("127.0.0.1:17890")
 	cfg := server.ServerConfig{}
@@ -71,6 +74,15 @@ func main() {
 	}
 	if srv.Audit != nil {
 		defer srv.Audit.Close()
+	}
+	useTUI, err := servertui.Select(*view, servertui.IsTerminal(os.Stdin) && servertui.IsTerminal(os.Stdout))
+	if err != nil {
+		log.Fatal(err)
+	}
+	var consoleLog *servertui.Log
+	if useTUI {
+		consoleLog = servertui.NewLog()
+		log.SetOutput(consoleLog)
 	}
 	listenStatus := *statusAddr
 	if listenStatus == "" {
@@ -127,6 +139,47 @@ func main() {
 				}
 			}()
 		}
+	}
+	if useTUI {
+		errCh := make(chan error, 1)
+		var serveFailure atomic.Value
+		go func() {
+			serveErr := srv.ListenAndServe()
+			if serveErr != nil {
+				serveFailure.Store(serveErr.Error())
+			}
+			errCh <- serveErr
+		}()
+		runErr := servertui.Run(os.Stdin, os.Stdout, servertui.Options{
+			Snapshot: func() servertui.Data {
+				now := time.Now()
+				health, _ := srv.SnapshotHealth()
+				data := servertui.Data{
+					Status:       srv.SnapshotStatus(now),
+					Health:       health,
+					Runtime:      srv.SnapshotRuntime(now),
+					Sessions:     srv.SessionManager.List(now),
+					Logs:         consoleLog.Lines(),
+					TLS:          srv.TLSConfig != nil,
+					ScheduleAddr: *scheduleAddr,
+					WorkspaceID:  *workspaceID,
+				}
+				if text, ok := serveFailure.Load().(string); ok {
+					data.ServeError = text
+				}
+				return data
+			},
+		})
+		_ = srv.Close()
+		serveErr := <-errCh
+		log.SetOutput(os.Stderr)
+		if runErr != nil {
+			log.Fatal(runErr)
+		}
+		if serveErr != nil {
+			log.Fatal(serveErr)
+		}
+		return
 	}
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)

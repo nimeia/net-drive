@@ -56,8 +56,7 @@ func startTLSWorkspace(t *testing.T) (string, *tls.Config) {
 	srv.AuthToken = testAuthToken
 	srv.DisableWatch = true
 	tlsListener := tls.NewListener(ln, serverTLS)
-	t.Cleanup(func() { _ = tlsListener.Close() })
-	go func() { _ = srv.Serve(tlsListener) }()
+	serveTestWorkspace(t, srv, tlsListener)
 
 	clientTLS, err := client.LoadTLSConfig(certFile, "localhost", false)
 	if err != nil {

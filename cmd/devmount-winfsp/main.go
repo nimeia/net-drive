@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -141,6 +142,13 @@ func main() {
 		signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
 		ctx, cancel := context.WithCancel(signalCtx)
+		if os.Getenv("DEVMOUNT_STOP_ON_STDIN_CLOSE") == "1" {
+			// The desktop manager owns the write end. EOF also covers parent exit.
+			go func() {
+				_, _ = io.Copy(io.Discard, os.Stdin)
+				cancel()
+			}()
+		}
 		maintenanceErr := make(chan error, 1)
 		watchErr := make(chan error, 1)
 		go func() {
@@ -158,8 +166,9 @@ func main() {
 		}()
 		go func() {
 			watchErr <- cli.MaintainWatch(ctx, clientcore.WatchOptions{
-				NodeID:    cli.RootNodeID,
-				Recursive: true,
+				InvalidateOnOverflow: true,
+				NodeID:               cli.RootNodeID,
+				Recursive:            true,
 				OnEvents: func(events []protocol.WatchEvent) error {
 					mount.InvalidateEvents(events)
 					return nil
@@ -174,8 +183,13 @@ func main() {
 		cancel()
 		maintErr := <-maintenanceErr
 		watchLoopErr := <-watchErr
+		// WinFsp has stopped issuing callbacks, so these handles are stable.
+		flushErr := cli.FlushWritableHandles()
 		if hostErr != nil {
 			log.Fatal(hostErr)
+		}
+		if flushErr != nil {
+			log.Fatal(flushErr)
 		}
 		if maintErr != nil {
 			log.Fatal(maintErr)

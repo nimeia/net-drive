@@ -12,23 +12,34 @@ import (
 const MaxFrameSize uint32 = 16 * 1024 * 1024
 
 func EncodeFrame(header protocol.Header, payload any) ([]byte, error) {
+	if header.Flags&protocol.FlagBinary != 0 {
+		return encodeBinaryFrame(header, payload)
+	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal payload: %w", err)
 	}
-	if uint64(protocol.HeaderLength)+uint64(len(payloadBytes)) > uint64(MaxFrameSize) {
-		return nil, fmt.Errorf("frame length %d exceeds limit %d", uint64(protocol.HeaderLength)+uint64(len(payloadBytes)), MaxFrameSize)
+	buf, err := allocateFrame(header, len(payloadBytes))
+	if err != nil {
+		return nil, err
+	}
+	copy(buf[4+protocol.HeaderLength:], payloadBytes)
+	return buf, nil
+}
+
+func allocateFrame(header protocol.Header, size int) ([]byte, error) {
+	if uint64(protocol.HeaderLength)+uint64(size) > uint64(MaxFrameSize) {
+		return nil, fmt.Errorf("frame length %d exceeds limit %d", uint64(protocol.HeaderLength)+uint64(size), MaxFrameSize)
 	}
 	header.Magic = [4]byte{'D', 'M', 'N', 'T'}
 	header.Version = protocol.Version
 	header.HeaderLength = protocol.HeaderLength
-	header.PayloadLength = uint32(len(payloadBytes))
+	header.PayloadLength = uint32(size)
 
-	frameLen := int(protocol.HeaderLength) + len(payloadBytes)
+	frameLen := int(protocol.HeaderLength) + size
 	buf := make([]byte, 4+frameLen)
 	binary.BigEndian.PutUint32(buf[:4], uint32(frameLen))
 	writeHeader(buf[4:4+protocol.HeaderLength], header)
-	copy(buf[4+protocol.HeaderLength:], payloadBytes)
 	return buf, nil
 }
 

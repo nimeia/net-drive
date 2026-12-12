@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -19,10 +20,31 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+		if os.Getenv("DEVMOUNT_STOP_ON_STDIN_CLOSE") == "1" {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			if err := os.WriteFile(target+".stopped", nil, 0o600); err != nil {
+				os.Exit(1)
+			}
+			return
+		}
 		time.Sleep(2 * time.Minute)
 		return
 	}
 	os.Exit(m.Run())
+}
+
+func serveMountTestWorkspace(t *testing.T, srv *server.Server, ln net.Listener) {
+	t.Helper()
+	// Serve owns a workspace directory handle. Wait for its workers before
+	// testing removes the workspace, including when the listener uses TLS.
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	})
 }
 
 func TestMountArgumentsUseLocalEndpoint(t *testing.T) {
@@ -35,12 +57,11 @@ func TestMountArgumentsUseLocalEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Listen() error = %v", err)
 	}
-	t.Cleanup(func() { _ = serverLn.Close() })
 	srv := server.New(serverLn.Addr().String())
 	srv.RootPath = t.TempDir()
 	srv.AuthToken = mountToken
 	srv.DisableWatch = true
-	go func() { _ = srv.Serve(serverLn) }()
+	serveMountTestWorkspace(t, srv, serverLn)
 
 	schedLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -127,5 +148,11 @@ func TestMountArgumentsUseLocalEndpoint(t *testing.T) {
 	}
 	if strings.Contains(string(data), "-tls-") {
 		t.Fatalf("plaintext mount arguments enable TLS:\n%s", data)
+	}
+	if status, err := manager.Unmount(); err != nil || status.State != "unmounted" {
+		t.Fatalf("Unmount() status=%+v error=%v", status, err)
+	}
+	if _, err := os.Stat(argsFile + ".stopped"); err != nil {
+		t.Fatalf("mount process did not finish graceful shutdown: %v", err)
 	}
 }

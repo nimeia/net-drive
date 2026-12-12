@@ -22,7 +22,7 @@ Current implementation:
 - bounded TCP transport, optionally protected by TLS 1.2+
 - 4-byte big-endian frame length
 - 32-byte fixed header
-- JSON payload
+- JSON payload by default, with optional binary read and write messages
 
 The message schema remains transport-agnostic so a future transport can replace TCP without changing filesystem operations.
 
@@ -62,6 +62,21 @@ The header is always 32 bytes.
 | 3 | `FlagAckRequired` |
 | 4 | `FlagReplay` |
 | 5 | `FlagCompressed` |
+| 6 | `FlagBinary` |
+
+### Binary file data
+
+Both peers must advertise `binary-data-v1` in their Hello capability lists on the current connection. The client can then set `FlagBinary` alongside `FlagRequest` on individual data-channel reads and writes. Without that bit the exchange uses JSON. Reconnects negotiate capabilities again.
+
+All integers are big-endian. Offsets are signed 64-bit integers. The frame length includes the header and excludes the four-byte length prefix. Data occupies the rest of the payload and has no additional length or padding.
+
+| Message | Bytes 0–7 | Bytes 8–15 | Remaining payload |
+|---|---|---|---|
+| ReadReq | Handle ID (uint64) | Offset | Requested length (uint32) |
+| WriteReq | Handle ID (uint64) | Offset | File bytes starting at byte 16 |
+| ReadResp | Offset | Byte 8 holds EOF (0 or 1) | File bytes starting at byte 9 |
+
+A successful binary read uses `FlagResponse` and `FlagBinary`. Write responses and errors always use JSON. Existing limits of 16 MiB per frame and 4 MiB per read or write still apply.
 
 ## Implemented Opcodes
 

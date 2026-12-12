@@ -16,23 +16,18 @@ type workspaceRecord struct {
 	online     bool
 }
 
-type ticketRecord struct {
-	workspaceID string
-	used        bool
-}
-
 // Registry records which workspaces are online and issues one-time attach tickets.
 // The registration credential is not the mount token.
 type Registry struct {
 	mu         sync.Mutex
 	workspaces map[string]*workspaceRecord
-	tickets    map[string]*ticketRecord
+	tickets    map[string]struct{}
 }
 
 func NewRegistry() *Registry {
 	return &Registry{
 		workspaces: map[string]*workspaceRecord{},
-		tickets:    map[string]*ticketRecord{},
+		tickets:    map[string]struct{}{},
 	}
 }
 
@@ -90,7 +85,7 @@ func (r *Registry) Issue(id string) (string, error) {
 		if _, taken := r.tickets[ticket]; taken {
 			continue
 		}
-		r.tickets[ticket] = &ticketRecord{workspaceID: id}
+		r.tickets[ticket] = struct{}{}
 		return ticket, nil
 	}
 }
@@ -102,12 +97,19 @@ func (r *Registry) Consume(ticket string) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	record := r.tickets[ticket]
-	if record == nil || record.used {
+	if _, ok := r.tickets[ticket]; !ok {
 		return errTicketUsed
 	}
-	record.used = true
+	delete(r.tickets, ticket)
 	return nil
+}
+
+func (r *Registry) offline(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing := r.workspaces[id]; existing != nil {
+		existing.online = false
+	}
 }
 
 func (r *Registry) workspaceOnline(id string) bool {

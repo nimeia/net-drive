@@ -56,6 +56,34 @@ func TestJournalPollMaxEventsAndAckMonotonic(t *testing.T) {
 	}
 }
 
+func TestJournalWrapMaintainsSequenceAndBacklog(t *testing.T) {
+	backend, err := newMetadataBackend(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := newJournalBroker(backend, time.Now, 3)
+	id, _, err := j.Subscribe(backend.RootNodeID(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 8 {
+		j.Append(protocol.WatchEvent{EventType: protocol.EventCreate, Path: "item"})
+	}
+	if page, err := j.Poll(id, 4, 3); err != nil || !page.NeedsResync {
+		t.Fatalf("missing overflow: %+v, %v", page, err)
+	}
+	page, err := j.Poll(id, 5, 2)
+	if err != nil || page.LatestSeq != 8 || len(page.Events) != 2 || page.Events[0].EventSeq != 6 || page.Events[1].EventSeq != 7 {
+		t.Fatalf("wrapped page = %+v, %v", page, err)
+	}
+	if _, err := j.Ack(id, 7); err != nil {
+		t.Fatal(err)
+	}
+	if snap := j.RuntimeSnapshot(); snap.OldestSeq != 6 || snap.LatestSeq != 8 || snap.TotalBacklog != 1 {
+		t.Fatalf("bad snapshot: %+v", snap)
+	}
+}
+
 func TestJournalWatchNotFoundErrors(t *testing.T) {
 	root := t.TempDir()
 	backend, err := newMetadataBackend(root)

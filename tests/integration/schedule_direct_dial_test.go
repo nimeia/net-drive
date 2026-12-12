@@ -8,18 +8,31 @@ import (
 	"developer-mount/internal/server"
 )
 
+func serveTestWorkspace(t *testing.T, srv *server.Server, ln net.Listener) {
+	t.Helper()
+	// Serve owns a workspace directory handle. Wait for its workers before
+	// testing removes the workspace, including when the listener uses TLS.
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	})
+}
+
 func TestDirectDialWithoutScheduler(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen() error = %v", err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
 
 	srv := server.New(ln.Addr().String())
 	srv.RootPath = t.TempDir()
 	srv.AuthToken = testAuthToken
 	srv.DisableWatch = true
-	go func() { _ = srv.Serve(ln) }()
+	serveTestWorkspace(t, srv, ln)
 
 	cli := client.New(ln.Addr().String())
 	if err := cli.Connect(); err != nil {

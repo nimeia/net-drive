@@ -15,8 +15,11 @@ type WatchOptions struct {
 	Recursive bool
 	PollEvery time.Duration
 	MaxEvents uint32
-	OnEvents  func([]protocol.WatchEvent) error
-	OnResync  func(protocol.ResyncResp) error
+	// InvalidateOnOverflow skips the subtree download for clients whose
+	// OnResync callback discards all cached state and refetches on demand.
+	InvalidateOnOverflow bool
+	OnEvents             func([]protocol.WatchEvent) error
+	OnResync             func(protocol.ResyncResp) error
 }
 
 func (c *Client) Subscribe(nodeID uint64, recursive bool) (protocol.SubscribeResp, error) {
@@ -124,7 +127,10 @@ func (c *Client) MaintainWatch(ctx context.Context, opts WatchOptions) error {
 		}
 
 		if resp.NeedsResync {
-			snapshot, err := c.Resync(watch.WatchID)
+			snapshot := protocol.ResyncResp{WatchID: watch.WatchID, SnapshotSeq: resp.LatestSeq}
+			if !opts.InvalidateOnOverflow || opts.OnResync == nil {
+				snapshot, err = c.Resync(watch.WatchID)
+			}
 			if err != nil {
 				if !retryableWatchError(err) {
 					return err
@@ -190,5 +196,5 @@ func retryableWatchError(err error) bool {
 			protocolErr.Code == protocol.ErrWatchNotFound
 	}
 	var netErr net.Error
-	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, ErrNotConnected)
+	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, ErrNotConnected)
 }

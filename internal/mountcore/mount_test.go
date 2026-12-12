@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"developer-mount/internal/clientcore"
 	"developer-mount/internal/protocol"
@@ -243,6 +244,28 @@ func TestLookupAndGetAttrUsePathCache(t *testing.T) {
 	}
 	if client.getAttrCount != 1 {
 		t.Fatalf("getAttrCount = %d, want 1", client.getAttrCount)
+	}
+}
+
+func TestOpenUsesLookedUpNodeAndAuthoritativeSize(t *testing.T) {
+	client := newFakeClient()
+	mount := New(client, Options{RootNodeID: 1, PathCacheTTL: time.Minute})
+	info, err := mount.Lookup("/README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := client.nodes[info.NodeID]
+	node.Size = 123
+	client.nodes[info.NodeID] = node
+	h, err := mount.Open("/README.md")
+	if err != nil || h.Info.Size != 123 {
+		t.Fatalf("open size %d error %v", h.Info.Size, err)
+	}
+	if _, err := mount.OpenDirectory("/"); err != nil {
+		t.Fatal(err)
+	}
+	if client.getAttrCount != 0 || client.lookupCount != 1 {
+		t.Fatalf("getattr=%d lookup=%d", client.getAttrCount, client.lookupCount)
 	}
 }
 

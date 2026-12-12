@@ -40,14 +40,19 @@ func (c *Client) MaintainSession(ctx context.Context, opts MaintenanceOptions) e
 		case <-ctx.Done():
 			timer.Stop()
 			return nil
+		case <-c.disconnected:
+			timer.Stop()
 		case <-timer.C:
 		}
-		if _, err := c.Heartbeat(); err == nil {
+		if _, err := c.Heartbeat(); err == nil || errors.Is(err, ErrRequestQueueTimeout) {
 			continue
 		}
 		report, err := c.reconnectAndRecover(ctx, opts.AuthToken, opts.RetryDelay)
 		if err != nil {
 			return err
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		if opts.OnRecovered != nil {
 			if err := opts.OnRecovered(report); err != nil {
@@ -58,8 +63,9 @@ func (c *Client) MaintainSession(ctx context.Context, opts MaintenanceOptions) e
 }
 
 func (c *Client) heartbeatInterval() time.Duration {
-	state := c.SnapshotState()
-	lease := time.Duration(state.LeaseSeconds) * time.Second
+	c.stateMu.RLock()
+	lease := time.Duration(c.state.LeaseSeconds) * time.Second
+	c.stateMu.RUnlock()
 	if lease <= 0 {
 		lease = 30 * time.Second
 	}
@@ -71,128 +77,91 @@ func (c *Client) heartbeatInterval() time.Duration {
 }
 
 func (c *Client) reconnectAndRecover(ctx context.Context, token string, retryDelay time.Duration) (RecoveryReport, error) {
+	// Keep the public connection unavailable while handshaking and recovering.
+	// Watches and filesystem calls must never use a partially restored session.
+	_ = c.Close()
 	snapshot := c.SnapshotRecoveryState()
-	sessionRecreated := false
-reconnectLoop:
-	for {
-		if err := ctx.Err(); err != nil {
-			return RecoveryReport{}, nil
-		}
-		_ = c.Close()
-		c.setSessionID(0)
-		if err := c.Connect(); err != nil {
+	c.stateMu.RLock()
+	lease := c.state.LeaseSeconds
+	c.stateMu.RUnlock()
+	for ctx.Err() == nil {
+		next := New(c.Addr)
+		next.Dial, next.TLSConfig = c.Dial, c.TLSConfig
+		next.DialTimeout, next.RequestTimeout = c.DialTimeout, c.RequestTimeout
+		next.RootNodeID = c.RootNodeID
+		next.nextReqID.Store(c.nextReqID.Load())
+		if err := next.Connect(); err != nil {
 			if !waitForRetry(ctx, retryDelay) {
-				return RecoveryReport{}, nil
+				break
 			}
 			continue
 		}
-		if _, err := c.Hello(); err != nil {
+		report, err := next.restoreSession(token, lease, snapshot)
+		if err != nil || ctx.Err() != nil {
+			_ = next.Close()
+			if ctx.Err() != nil {
+				break
+			}
 			if !isTransientClientError(err) {
-				return RecoveryReport{}, fmt.Errorf("renegotiate protocol: %w", err)
+				return RecoveryReport{}, err
 			}
 			if !waitForRetry(ctx, retryDelay) {
-				return RecoveryReport{}, nil
+				break
 			}
 			continue
 		}
-		if _, err := c.Auth(token); err != nil {
-			if !isTransientClientError(err) {
-				return RecoveryReport{}, fmt.Errorf("reauthenticate: %w", err)
-			}
-			if !waitForRetry(ctx, retryDelay) {
-				return RecoveryReport{}, nil
-			}
-			continue
-		}
-
-		recreated := false
-		if _, err := c.ResumeSession(snapshot.SessionID, snapshot.ClientInstanceID); err != nil {
-			if !hasProtocolCode(err, protocol.ErrSessionExpired, protocol.ErrSessionNotFound) {
-				if !isTransientClientError(err) {
-					return RecoveryReport{}, fmt.Errorf("resume session: %w", err)
-				}
-				if !waitForRetry(ctx, retryDelay) {
-					return RecoveryReport{}, nil
-				}
-				continue
-			}
-			lease := c.SnapshotState().LeaseSeconds
-			if lease == 0 {
-				lease = 30
-			}
-			if _, createErr := c.CreateSession(snapshot.ClientInstanceID, lease); createErr != nil {
-				if !isTransientClientError(createErr) {
-					return RecoveryReport{}, fmt.Errorf("recreate session: %w", createErr)
-				}
-				if !waitForRetry(ctx, retryDelay) {
-					return RecoveryReport{}, nil
-				}
-				continue
-			}
-			recreated = true
-			sessionRecreated = true
-			snapshot.SessionID = c.sessionID()
-		}
-
-		report := RecoveryReport{SessionID: c.sessionID(), Recreated: recreated || sessionRecreated}
-		if len(snapshot.Handles) > 0 {
-			resp, err := requestDecode[protocol.RecoverHandlesResp](c, protocol.ChannelRecovery, protocol.OpcodeRecoverHandlesReq, protocol.RecoverHandlesReq{Handles: snapshot.Handles})
-			if err != nil {
-				if isTransientClientError(err) {
-					if !waitForRetry(ctx, retryDelay) {
-						return RecoveryReport{}, nil
-					}
-					continue reconnectLoop
-				}
-				return RecoveryReport{}, fmt.Errorf("recover handles: %w", err)
-			}
-			report.Handles = resp.Handles
-		}
-		if len(snapshot.NodeIDs) > 0 {
-			resp, err := requestDecode[protocol.RevalidateResp](c, protocol.ChannelRecovery, protocol.OpcodeRevalidateReq, protocol.RevalidateReq{NodeIDs: snapshot.NodeIDs})
-			if err != nil {
-				if isTransientClientError(err) {
-					if !waitForRetry(ctx, retryDelay) {
-						return RecoveryReport{}, nil
-					}
-					continue reconnectLoop
-				}
-				return RecoveryReport{}, fmt.Errorf("revalidate nodes: %w", err)
-			}
-			report.Nodes = resp.Entries
-		}
-		if len(snapshot.Watches) > 0 {
-			resp, err := requestDecode[protocol.ResubscribeResp](c, protocol.ChannelRecovery, protocol.OpcodeResubscribeReq, protocol.ResubscribeReq{Watches: snapshot.Watches})
-			if err != nil {
-				if isTransientClientError(err) {
-					if !waitForRetry(ctx, retryDelay) {
-						return RecoveryReport{}, nil
-					}
-					continue reconnectLoop
-				}
-				return RecoveryReport{}, fmt.Errorf("resubscribe watches: %w", err)
-			}
-			report.Watches = resp.Watches
-		}
-		if len(snapshot.DirCursors) > 0 {
-			resp, err := requestDecode[protocol.RecoverDirCursorsResp](c, protocol.ChannelRecovery, protocol.OpcodeRecoverDirCursorsReq, protocol.RecoverDirCursorsReq{Cursors: snapshot.DirCursors})
-			if err != nil {
-				if isTransientClientError(err) {
-					if !waitForRetry(ctx, retryDelay) {
-						return RecoveryReport{}, nil
-					}
-					continue reconnectLoop
-				}
-				return RecoveryReport{}, fmt.Errorf("recover directory cursors: %w", err)
-			}
-			report.DirCursors = resp.Cursors
-		}
-		c.applyRecoveredHandlesWithSpecs(report.Handles, snapshot.Handles)
-		c.applyRevalidatedNodes(report.Nodes)
-		c.applyResubscribedWatchesWithSpecs(report.Watches, snapshot.Watches)
-		c.applyRecoveredDirCursors(report.DirCursors)
+		c.reqMu.Lock()
+		c.stateMu.Lock()
+		c.state, c.SessionID = next.state, next.SessionID
+		c.nextReqID.Store(next.nextReqID.Load())
+		c.Conn, c.binaryData = next.Conn, next.binaryData
+		c.stateMu.Unlock()
+		c.reqMu.Unlock()
 		return report, nil
 	}
+	return RecoveryReport{}, nil
+}
+
+func (c *Client) restoreSession(token string, lease uint32, snapshot RecoverySnapshot) (RecoveryReport, error) {
+	if _, err := c.Hello(); err != nil {
+		return RecoveryReport{}, fmt.Errorf("renegotiate protocol: %w", err)
+	}
+	if _, err := c.Auth(token); err != nil {
+		return RecoveryReport{}, fmt.Errorf("reauthenticate: %w", err)
+	}
+	if _, err := c.ResumeSession(snapshot.SessionID, snapshot.ClientInstanceID); err != nil {
+		if !hasProtocolCode(err, protocol.ErrSessionExpired, protocol.ErrSessionNotFound) {
+			return RecoveryReport{}, fmt.Errorf("resume session: %w", err)
+		}
+		// Node numbers and journal positions belong to the old server. Only
+		// the root is well-defined across sessions. MaintainWatch will start
+		// a new subscription with the new journal's starting position.
+		if _, err := c.CreateSession(snapshot.ClientInstanceID, lease); err != nil {
+			return RecoveryReport{}, fmt.Errorf("recreate session: %w", err)
+		}
+		return RecoveryReport{SessionID: c.sessionID(), Recreated: true}, nil
+	}
+
+	handles, err := c.RecoverHandles(snapshot.Handles)
+	if err != nil {
+		return RecoveryReport{}, fmt.Errorf("recover handles: %w", err)
+	}
+	cursors, err := c.RecoverDirCursors(snapshot.DirCursors)
+	if err != nil {
+		return RecoveryReport{}, fmt.Errorf("recover directory cursors: %w", err)
+	}
+	watches, err := c.ResubscribeWatches(snapshot.Watches)
+	if err != nil {
+		return RecoveryReport{}, fmt.Errorf("resubscribe watches: %w", err)
+	}
+	nodes, err := c.RevalidateNodes(snapshot.NodeIDs)
+	if err != nil {
+		return RecoveryReport{}, fmt.Errorf("revalidate nodes: %w", err)
+	}
+	return RecoveryReport{
+		SessionID: c.sessionID(), Handles: handles.Handles, DirCursors: cursors.Cursors,
+		Watches: watches.Watches, Nodes: nodes.Entries,
+	}, nil
 }
 
 func hasProtocolCode(err error, codes ...protocol.ErrorCode) bool {
@@ -221,6 +190,7 @@ func isTransientClientError(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr) ||
 		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, ErrNotConnected)
 }

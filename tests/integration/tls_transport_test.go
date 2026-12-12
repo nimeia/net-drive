@@ -30,14 +30,13 @@ func TestTLSTransportHandshakeAndAuthenticatedRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Listen() error = %v", err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
 
 	srv := server.New(ln.Addr().String())
 	srv.RootPath = t.TempDir()
 	srv.AuthToken = testAuthToken
 	srv.DisableWatch = true
 	tlsListener := tls.NewListener(ln, serverTLS)
-	go func() { _ = srv.Serve(tlsListener) }()
+	serveTestWorkspace(t, srv, tlsListener)
 
 	clientTLS, err := client.LoadTLSConfig(certFile, "localhost", false)
 	if err != nil {

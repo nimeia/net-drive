@@ -22,6 +22,7 @@ func TestShippedPathsUsePeerOrRelay(t *testing.T) {
 			t.Fatalf("Path = %q, want peer", client.Path)
 		}
 		exchangePayload(t, client.Addr, "tcp-candidate")
+		exchangePayload(t, client.Addr, "tcp-reconnect")
 		if svc.RelayBytes() != 0 {
 			t.Fatalf("RelayBytes = %d, want 0", svc.RelayBytes())
 		}
@@ -46,6 +47,7 @@ func TestShippedPathsUsePeerOrRelay(t *testing.T) {
 		if svc.PeerBytes() == 0 {
 			t.Fatal("PeerBytes = 0, want the mount payload on the punched path")
 		}
+		exchangePayload(t, client.Addr, "udp-reconnect")
 	})
 
 	t.Run("unreachable", func(t *testing.T) {
@@ -62,6 +64,7 @@ func TestShippedPathsUsePeerOrRelay(t *testing.T) {
 			t.Fatalf("second Path = %q, want relay", second.Path)
 		}
 		exchangePayload(t, first.Addr, "relay-one")
+		exchangePayload(t, first.Addr, "relay-reconnect")
 		exchangePayload(t, second.Addr, "relay-two")
 		if svc.PeerBytes() != 0 {
 			t.Fatalf("PeerBytes = %d, want 0", svc.PeerBytes())

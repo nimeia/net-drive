@@ -34,6 +34,7 @@ type journalBroker struct {
 
 	mu               observedRWMutex
 	events           []protocol.WatchEvent
+	oldest           int // index of the oldest retained event
 	watches          map[uint64]*watchSubscription
 	recoveredWatches map[recoveredWatchKey]uint64
 }
@@ -56,10 +57,7 @@ func newJournalBroker(backend *metadataBackend, now func() time.Time, retention 
 func (j *journalBroker) latestSeq() uint64 {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	if len(j.events) == 0 {
-		return 0
-	}
-	return j.events[len(j.events)-1].EventSeq
+	return j.nextSeq.Load()
 }
 
 func (j *journalBroker) Counts() (events, watches int) {
@@ -100,20 +98,23 @@ func (j *journalBroker) PollForSession(sessionID, watchID, afterSeq uint64, maxE
 
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	resp := protocol.PollEventsResp{LatestSeq: latestSeqFromSlice(j.events), AckedSeq: watch.AckedSeq}
-	if len(j.events) == 0 {
+	resp := protocol.PollEventsResp{LatestSeq: j.nextSeq.Load(), AckedSeq: watch.AckedSeq}
+	if afterSeq >= resp.LatestSeq {
 		return resp, nil
 	}
-	oldestSeq := j.events[0].EventSeq
+	if len(j.events) == 0 {
+		resp.Overflow, resp.NeedsResync = true, true
+		return resp, nil
+	}
+	oldestSeq := j.events[j.oldest].EventSeq
 	if afterSeq+1 < oldestSeq {
 		resp.Overflow = true
 		resp.NeedsResync = true
 		return resp, nil
 	}
-	for _, evt := range j.events {
-		if evt.EventSeq <= afterSeq {
-			continue
-		}
+	// Sequence numbers are contiguous. Skip acknowledged entries directly.
+	for i := int(afterSeq + 1 - oldestSeq); i < len(j.events); i++ {
+		evt := j.events[(j.oldest+i)%len(j.events)]
 		if !watchMatches(watch, evt) {
 			continue
 		}
@@ -139,7 +140,7 @@ func (j *journalBroker) AckForSession(sessionID, watchID, eventSeq uint64) (uint
 	if watch.OwnerSessionID != sessionID {
 		return 0, errAccessDenied
 	}
-	latest := latestSeqFromSlice(j.events)
+	latest := j.nextSeq.Load()
 	if eventSeq > latest {
 		return watch.AckedSeq, fmt.Errorf("ack sequence %d exceeds latest %d", eventSeq, latest)
 	}
@@ -158,13 +159,25 @@ func (j *journalBroker) ResyncForSession(sessionID, watchID uint64) (protocol.Re
 	if err != nil {
 		return protocol.ResyncResp{}, err
 	}
-	j.mu.RLock()
-	defer j.mu.RUnlock()
+	// Start the replay boundary before walking. Changes during the walk
+	// may be seen twice but cannot fall between the snapshot and the poll.
+	seq := j.latestSeq()
 	entries, err := j.backend.SnapshotSubtree(watch.NodeID, watch.Recursive)
 	if err != nil {
 		return protocol.ResyncResp{}, err
 	}
-	return protocol.ResyncResp{WatchID: watchID, SnapshotSeq: latestSeqFromSlice(j.events), Entries: entries}, nil
+	return protocol.ResyncResp{WatchID: watchID, SnapshotSeq: seq, Entries: entries}, nil
+}
+
+// requireResync leaves a gap in the sequence when the filesystem could not
+// report a complete change set. New subscriptions start after the gap.
+func (j *journalBroker) requireResync() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.nextSeq.Add(1)
+	clear(j.events)
+	j.events = j.events[:0]
+	j.oldest = 0
 }
 
 func (j *journalBroker) Append(event protocol.WatchEvent) {
@@ -181,9 +194,11 @@ func (j *journalBroker) Append(event protocol.WatchEvent) {
 	// then deliver that higher sequence while latest, the tail, is still lower,
 	// and Ack rejects it.
 	event.EventSeq = j.nextSeq.Add(1)
-	j.events = append(j.events, event)
-	if len(j.events) > j.retention {
-		j.events = append([]protocol.WatchEvent(nil), j.events[len(j.events)-j.retention:]...)
+	if len(j.events) < j.retention {
+		j.events = append(j.events, event)
+	} else {
+		j.events[j.oldest] = event
+		j.oldest = (j.oldest + 1) % j.retention
 	}
 	j.mu.Unlock()
 }
@@ -207,13 +222,6 @@ func (j *journalBroker) watchForSession(sessionID, watchID uint64) (*watchSubscr
 		return nil, errAccessDenied
 	}
 	return &copyWatch, nil
-}
-
-func latestSeqFromSlice(events []protocol.WatchEvent) uint64 {
-	if len(events) == 0 {
-		return 0
-	}
-	return events[len(events)-1].EventSeq
 }
 
 func watchMatches(watch *watchSubscription, evt protocol.WatchEvent) bool {

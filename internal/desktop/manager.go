@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -101,6 +102,7 @@ type Manager struct {
 	mu              sync.Mutex
 	mountBinary     string
 	cmd             *exec.Cmd
+	stopPipe        io.WriteCloser
 	done            chan struct{}
 	state           string
 	stopping        bool
@@ -325,14 +327,20 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 	}
 	args := mountCommandArgs(config, dialAddr)
 	command := exec.Command(binary, args...)
-	command.Env = append(os.Environ(), "DEVMOUNT_AUTH_TOKEN="+config.Token)
+	command.Env = append(os.Environ(), "DEVMOUNT_AUTH_TOKEN="+config.Token, "DEVMOUNT_STOP_ON_STDIN_CLOSE=1")
 	if len(m.extraEnv) > 0 {
 		command.Env = append(command.Env, m.extraEnv...)
 	}
 	configureBackgroundCommand(command)
+	stopPipe, err := command.StdinPipe()
+	if err != nil {
+		m.mu.Unlock()
+		return m.Status(), fmt.Errorf("创建卸载通知管道: %w", err)
+	}
 	stdout, stdoutErr := command.StdoutPipe()
 	stderr, stderrErr := command.StderrPipe()
 	if stdoutErr != nil || stderrErr != nil {
+		_ = stopPipe.Close()
 		m.mu.Unlock()
 		return m.Status(), errors.New("无法捕获挂载进程输出")
 	}
@@ -354,6 +362,7 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 		m.mu.Unlock()
 		return m.Status(), fmt.Errorf("启动挂载进程: %w", err)
 	}
+	m.stopPipe = stopPipe
 	m.tunnel = endpoint
 	kept = true
 	m.mu.Unlock()
@@ -369,7 +378,6 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 	for {
 		select {
 		case <-done:
-			m.closeTunnel()
 			status := m.Status()
 			if status.LastError == "" {
 				status.LastError = "挂载进程已退出"
@@ -378,24 +386,23 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 		case <-ticker.C:
 			if lookupMountPoint(config.Drive) {
 				m.mu.Lock()
-				if m.cmd == command {
+				if m.cmd == command && !m.stopping {
 					m.state = "mounted"
 				}
 				m.mu.Unlock()
 				return m.Status(), nil
 			}
 		case <-deadline.C:
-			_ = command.Process.Kill()
-			m.closeTunnel()
+			_ = stopMountProcess(command, stopPipe, done)
 			return m.Status(), fmt.Errorf("等待 %s: 挂载超时", config.Drive)
 		}
 	}
 }
 
 func (m *Manager) Unmount() (MountStatus, error) {
-	m.closeTunnel()
 	m.mu.Lock()
 	command := m.cmd
+	stopPipe := m.stopPipe
 	done := m.done
 	if command == nil {
 		m.state = "unmounted"
@@ -406,17 +413,39 @@ func (m *Manager) Unmount() (MountStatus, error) {
 	m.state = "unmounting"
 	m.mu.Unlock()
 
+	err := stopMountProcess(command, stopPipe, done)
+	status := m.Status()
+	if err == nil && status.State == "error" {
+		err = errors.New(status.LastError)
+	}
+	return status, err
+}
+
+// Keep the tunnel available while WinFsp drains callbacks and the child flushes
+// dirty files. Older child binaries may ignore the EOF and need a forced stop.
+func stopMountProcess(command *exec.Cmd, stopPipe io.WriteCloser, done <-chan struct{}) error {
+	if stopPipe != nil {
+		_ = stopPipe.Close()
+		select {
+		case <-done:
+			return nil
+		case <-time.After(15 * time.Second):
+		}
+	}
 	if err := command.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return m.Status(), fmt.Errorf("停止挂载进程: %w", err)
+		return fmt.Errorf("停止挂载进程: %w", err)
 	}
 	if done != nil {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			return m.Status(), errors.New("卸载超时")
+			return errors.New("卸载超时")
 		}
 	}
-	return m.Status(), nil
+	if stopPipe != nil {
+		return errors.New("卸载超时，已强制停止挂载进程，部分写入可能未完成")
+	}
+	return nil
 }
 
 func (m *Manager) OpenWorkspace() error {
@@ -460,10 +489,12 @@ func (m *Manager) Shutdown() {
 
 func (m *Manager) waitForProcess(command *exec.Cmd, done chan struct{}) {
 	err := command.Wait()
+	var endpoint *schedule.Endpoint
 	m.mu.Lock()
 	if m.cmd == command {
+		endpoint, m.tunnel = m.tunnel, nil
 		m.cmd = nil
-		if m.stopping {
+		if m.stopping && (err == nil || m.stopPipe == nil) {
 			m.state = "unmounted"
 			m.lastError = ""
 		} else {
@@ -475,9 +506,13 @@ func (m *Manager) waitForProcess(command *exec.Cmd, done chan struct{}) {
 			}
 		}
 		m.stopping = false
+		m.stopPipe = nil
+	}
+	m.mu.Unlock()
+	if endpoint != nil {
+		_ = endpoint.Close()
 	}
 	close(done)
-	m.mu.Unlock()
 }
 
 func (m *Manager) captureOutput(stream interface{ Read([]byte) (int, error) }) {
@@ -668,16 +703,6 @@ func (m *Manager) openScheduledEndpoint(config WorkspaceConfig) (string, *schedu
 		return "", nil, fmt.Errorf("本地端点地址无效: %w", err)
 	}
 	return endpoint.Addr, endpoint, nil
-}
-
-func (m *Manager) closeTunnel() {
-	m.mu.Lock()
-	endpoint := m.tunnel
-	m.tunnel = nil
-	m.mu.Unlock()
-	if endpoint != nil {
-		_ = endpoint.Close()
-	}
 }
 
 func driveAvailable(drive string) bool {

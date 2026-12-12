@@ -3,6 +3,8 @@ package clientcore
 import (
 	"fmt"
 	"io"
+	"os"
+	"slices"
 	"time"
 
 	"developer-mount/internal/protocol"
@@ -10,7 +12,14 @@ import (
 )
 
 func (c *Client) request(channel protocol.Channel, opcode protocol.Opcode, reqPayload any, respPayload any) error {
-	c.reqMu.Lock()
+	timeout := c.RequestTimeout
+	if timeout <= 0 {
+		timeout = defaultRequestTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	if !c.reqMu.lockUntil(deadline) {
+		return ErrRequestQueueTimeout
+	}
 	defer c.reqMu.Unlock()
 	if c.Conn == nil {
 		return ErrNotConnected
@@ -18,18 +27,35 @@ func (c *Client) request(channel protocol.Channel, opcode protocol.Opcode, reqPa
 	requestID := c.nextReqID.Add(1)
 	sessionID := c.sessionID()
 	header := protocol.Header{Channel: channel, Opcode: opcode, Flags: protocol.FlagRequest, RequestID: requestID, SessionID: sessionID}
+	if c.binaryData && channel == protocol.ChannelData && (opcode == protocol.OpcodeReadReq || opcode == protocol.OpcodeWriteReq) {
+		header.Flags |= protocol.FlagBinary
+	}
 	frame, err := transport.EncodeFrame(header, reqPayload)
 	if err != nil {
 		return err
 	}
-	timeout := c.RequestTimeout
-	if timeout <= 0 {
-		timeout = defaultRequestTimeout
+	if !time.Now().Before(deadline) {
+		return fmt.Errorf("before sending request: %w", os.ErrDeadlineExceeded)
 	}
-	if err := c.Conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+	// A partial frame or a late reply makes this synchronous stream unusable.
+	// Drop it before releasing reqMu. Never replay the failed operation here.
+	validReply := false
+	defer func() {
+		if validReply {
+			_ = c.Conn.SetDeadline(time.Time{})
+			return
+		}
+		_ = c.Conn.Close()
+		c.Conn = nil
+		c.binaryData = false
+		select {
+		case c.disconnected <- struct{}{}:
+		default:
+		}
+	}()
+	if err := c.Conn.SetDeadline(deadline); err != nil {
 		return fmt.Errorf("set request deadline: %w", err)
 	}
-	defer c.Conn.SetDeadline(time.Time{})
 
 	if err := writeFull(c.Conn, frame); err != nil {
 		return err
@@ -56,14 +82,32 @@ func (c *Client) request(channel protocol.Channel, opcode protocol.Opcode, reqPa
 	if sessionID != 0 && respHeader.SessionID != sessionID {
 		return fmt.Errorf("response session mismatch: want=%d got=%d", sessionID, respHeader.SessionID)
 	}
+	binaryRead := header.Flags&protocol.FlagBinary != 0 && respHeader.Opcode == protocol.OpcodeReadResp && respHeader.Flags&protocol.FlagError == 0
+	if binaryRead != (respHeader.Flags&protocol.FlagBinary != 0) {
+		return fmt.Errorf("unexpected response encoding for opcode %d", respHeader.Opcode)
+	}
 	if respHeader.Flags&protocol.FlagError != 0 {
 		errPayload, decodeErr := transport.DecodePayload[protocol.ErrorResp](payload)
 		if decodeErr != nil {
 			return fmt.Errorf("decode error payload: %w", decodeErr)
 		}
+		validReply = true
 		return &ProtocolError{Code: errPayload.Code, Message: errPayload.Message, Retryable: errPayload.Retryable, Details: errPayload.Details}
 	}
-	return DecodeInto(payload, respPayload)
+	if binaryRead {
+		target, ok := respPayload.(*protocol.ReadResp)
+		if !ok {
+			return fmt.Errorf("invalid read response target %T", respPayload)
+		}
+		*target, err = transport.DecodeReadResponse(respHeader, payload)
+	} else {
+		err = DecodeInto(payload, respPayload)
+	}
+	if hello, ok := respPayload.(*protocol.HelloResp); ok && err == nil {
+		c.binaryData = slices.Contains(hello.Capabilities.Features, protocol.FeatureBinaryData)
+	}
+	validReply = err == nil
+	return err
 }
 
 func writeFull(w io.Writer, data []byte) error {

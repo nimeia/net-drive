@@ -28,8 +28,10 @@ type Client struct {
 	SessionID      uint64
 	RootNodeID     uint64
 
-	reqMu     sync.Mutex
-	nextReqID atomic.Uint64
+	reqMu        requestGate
+	binaryData   bool // negotiated for Conn, protected by reqMu
+	nextReqID    atomic.Uint64
+	disconnected chan struct{}
 
 	stateMu sync.RWMutex
 	state   RuntimeState
@@ -61,6 +63,7 @@ type RuntimeState struct {
 func New(addr string) *Client {
 	c := &Client{Addr: addr, RootNodeID: 1, DialTimeout: defaultDialTimeout, RequestTimeout: defaultRequestTimeout}
 	c.nextReqID.Store(1)
+	c.disconnected = make(chan struct{}, 1)
 	c.state = RuntimeState{
 		ClientName:        defaultClientName,
 		ClientVersion:     buildinfo.Version,
@@ -98,6 +101,7 @@ func (c *Client) Connect() error {
 		return err
 	}
 	c.Conn = conn
+	c.binaryData = false
 	return nil
 }
 
@@ -109,6 +113,7 @@ func (c *Client) Close() error {
 	}
 	conn := c.Conn
 	c.Conn = nil
+	c.binaryData = false
 	return conn.Close()
 }
 

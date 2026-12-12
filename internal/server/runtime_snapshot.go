@@ -45,9 +45,8 @@ func (b *metadataBackend) RuntimeSnapshot() MetadataRuntimeSnapshot {
 	if b == nil {
 		return MetadataRuntimeSnapshot{}
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.pruneExpiredCachesLocked(b.now())
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	return MetadataRuntimeSnapshot{
 		Nodes:          len(b.nodesByID),
 		NodePaths:      len(b.nodesByPath),
@@ -86,20 +85,19 @@ func (j *journalBroker) RuntimeSnapshot() JournalRuntimeSnapshot {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	out := JournalRuntimeSnapshot{Events: len(j.events), Watches: len(j.watches), Locks: j.mu.Snapshot()}
+	out.LatestSeq = j.nextSeq.Load()
 	if len(j.events) > 0 {
-		out.OldestSeq = j.events[0].EventSeq
-		out.LatestSeq = j.events[len(j.events)-1].EventSeq
+		out.OldestSeq = j.events[j.oldest].EventSeq
 	}
 	for _, watch := range j.watches {
 		backlog := 0
-		for _, evt := range j.events {
-			if evt.EventSeq <= watch.AckedSeq {
-				continue
+		if len(j.events) > 0 && watch.AckedSeq < out.LatestSeq {
+			first := max(watch.AckedSeq+1, out.OldestSeq)
+			for i := int(first - out.OldestSeq); i < len(j.events); i++ {
+				if watchMatches(watch, j.events[(j.oldest+i)%len(j.events)]) {
+					backlog++
+				}
 			}
-			if !watchMatches(watch, evt) {
-				continue
-			}
-			backlog++
 		}
 		out.TotalBacklog += backlog
 		if backlog > out.MaxWatchBacklog {

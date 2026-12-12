@@ -4,9 +4,9 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -134,9 +134,10 @@ func ServeWorkspace(ctx context.Context, cfg JoinConfig) (*Endpoint, error) {
 		reader:  reader,
 		punch:   punch,
 		waiters: map[string]chan message{},
-		early:   map[string]message{},
+		cancel:  cancel,
 		done:    make(chan struct{}),
 	}
+	context.AfterFunc(runCtx, side.cleanup)
 	go side.readLoop()
 	endpoint := &Endpoint{
 		done: side.done,
@@ -150,22 +151,22 @@ func ServeWorkspace(ctx context.Context, cfg JoinConfig) (*Endpoint, error) {
 }
 
 type workspaceSide struct {
-	ctx       context.Context
-	cfg       JoinConfig
-	ctrl      net.Conn
-	reader    *bufio.Reader
-	punch     *net.UDPConn
-	punchMu   sync.Mutex
-	streaming bool
-	mu        sync.Mutex
-	waiters   map[string]chan message
-	early     map[string]message
-	once      sync.Once
-	done      chan struct{}
+	ctx     context.Context
+	cfg     JoinConfig
+	ctrl    net.Conn
+	reader  *bufio.Reader
+	punch   *net.UDPConn
+	punchMu sync.Mutex
+	mu      sync.Mutex
+	waiters map[string]chan message
+	cancel  context.CancelFunc
+	once    sync.Once
+	done    chan struct{}
 }
 
 func (w *workspaceSide) cleanup() {
 	w.once.Do(func() {
+		w.cancel()
 		_ = w.ctrl.Close()
 		if w.punch != nil {
 			_ = w.punch.Close()
@@ -180,13 +181,15 @@ func (w *workspaceSide) readLoop() {
 		if w.ctx.Err() != nil {
 			return
 		}
+		_ = w.ctrl.SetReadDeadline(time.Now().Add(30 * time.Second))
 		msg, err := readMsg(w.reader)
 		if err != nil {
 			return
 		}
 		switch msg.Op {
 		case opPeer:
-			go w.handlePeer(msg)
+			// Install the waiter synchronously before reading the next decision.
+			go w.handlePeer(msg, w.registerWait(msg.Ticket))
 		case opDecide:
 			w.deliver(msg)
 		}
@@ -196,10 +199,6 @@ func (w *workspaceSide) readLoop() {
 func (w *workspaceSide) registerWait(ticket string) chan message {
 	ch := make(chan message, 1)
 	w.mu.Lock()
-	if msg, ok := w.early[ticket]; ok {
-		delete(w.early, ticket)
-		ch <- msg
-	}
 	w.waiters[ticket] = ch
 	w.mu.Unlock()
 	return ch
@@ -208,11 +207,6 @@ func (w *workspaceSide) registerWait(ticket string) chan message {
 func (w *workspaceSide) deliver(msg message) {
 	w.mu.Lock()
 	ch := w.waiters[msg.Ticket]
-	if ch == nil {
-		w.early[msg.Ticket] = msg
-		w.mu.Unlock()
-		return
-	}
 	w.mu.Unlock()
 	select {
 	case ch <- msg:
@@ -220,17 +214,24 @@ func (w *workspaceSide) deliver(msg message) {
 	}
 }
 
-func (w *workspaceSide) handlePeer(msg message) {
-	// Register the waiter before punching so a decide during the punch is kept.
-	decisionCh := w.registerWait(msg.Ticket)
+func (w *workspaceSide) handlePeer(msg message, decisionCh <-chan message) {
+	defer func() {
+		w.mu.Lock()
+		delete(w.waiters, msg.Ticket)
+		w.mu.Unlock()
+	}()
 	var punchAddr net.Addr
 	punchOK := false
-	if len(msg.UDP) > 0 && w.punch != nil {
-		w.punchMu.Lock()
-		if !w.streaming {
-			punchAddr, punchOK = AttemptPunch(w.punch, msg.UDP, w.cfg.PunchTimeout)
-		}
-		w.punchMu.Unlock()
+	// A busy punch socket cannot negotiate another stream. Other clients
+	// can still choose TCP or relay without disturbing the active reader.
+	ownsPunch := len(msg.UDP) > 0 && w.punchMu.TryLock()
+	if ownsPunch {
+		defer func() {
+			if ownsPunch {
+				w.punchMu.Unlock()
+			}
+		}()
+		punchAddr, punchOK = AttemptPunch(w.punch, msg.UDP, w.cfg.PunchTimeout)
 	}
 	var decision message
 	select {
@@ -240,6 +241,10 @@ func (w *workspaceSide) handlePeer(msg message) {
 	case <-w.ctx.Done():
 		return
 	}
+	if decision.Via != "udp" && ownsPunch {
+		w.punchMu.Unlock()
+		ownsPunch = false
+	}
 	switch decision.Via {
 	case "tcp":
 		return
@@ -247,18 +252,11 @@ func (w *workspaceSide) handlePeer(msg message) {
 		if !punchOK || punchAddr == nil {
 			return
 		}
-		w.punchMu.Lock()
-		if w.streaming {
-			w.punchMu.Unlock()
-			return
-		}
-		w.streaming = true
-		w.punchMu.Unlock()
 		serverConn, err := net.DialTimeout("tcp", w.cfg.BridgeAddr, 3*time.Second)
 		if err != nil {
 			return
 		}
-		splice(newUDPStream(w.punch, punchAddr), serverConn, nil)
+		spliceContext(w.ctx, startUDPStream(w.punch, punchAddr, true), serverConn, nil)
 	default:
 		serverConn, err := net.DialTimeout("tcp", w.cfg.BridgeAddr, 3*time.Second)
 		if err != nil {
@@ -269,7 +267,7 @@ func (w *workspaceSide) handlePeer(msg message) {
 			_ = serverConn.Close()
 			return
 		}
-		splice(relayConn, serverConn, nil)
+		spliceContext(w.ctx, relayConn, serverConn, nil)
 	}
 }
 
@@ -284,6 +282,47 @@ func OpenLocalEndpoint(ctx context.Context, cfg JoinConfig) (*Endpoint, error) {
 	if cfg.SchedAddr == "" || cfg.WorkspaceID == "" {
 		return nil, errors.New("scheduler address and workspace id are required")
 	}
+	first, err := attachRoute(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = first.conn.Close()
+		return nil, err
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer cancel()
+		stop := context.AfterFunc(runCtx, func() { _ = ln.Close() })
+		defer stop()
+		defer ln.Close()
+		acceptLocal(runCtx, ln, cfg, first)
+	}()
+	return &Endpoint{
+		Addr:   ln.Addr().String(),
+		Ticket: first.ticket,
+		Path:   first.path,
+		done:   done,
+		Close: func() error {
+			cancel()
+			<-done
+			return nil
+		},
+	}, nil
+}
+
+// Each local connection needs a fresh attach decision and a single-use route.
+// Endpoint.Ticket and Endpoint.Path describe the initial route.
+type route struct {
+	ticket string
+	path   string
+	conn   io.ReadWriteCloser
+}
+
+func attachRoute(ctx context.Context, cfg JoinConfig) (*route, error) {
 	punch, err := listenPunchSocket()
 	if err != nil {
 		return nil, err
@@ -321,71 +360,34 @@ func OpenLocalEndpoint(ctx context.Context, cfg JoinConfig) (*Endpoint, error) {
 		return nil, errors.New(resp.Error)
 	}
 
-	routable := probeTCP(ctx, resp.TCP, cfg.ProbeTimeout)
+	routable, direct := probeTCP(ctx, resp.TCP, cfg.ProbeTimeout)
 	var punchAddr net.Addr
 	punchOK := false
-	if len(resp.UDP) > 0 {
+	if direct == nil && len(resp.UDP) > 0 {
 		punchAddr, punchOK = AttemptPunch(punch, resp.UDP, cfg.PunchTimeout)
 	}
 	choice := ChoosePath(Observation{Routable: routable, PunchOK: punchOK})
 	if err := sendDecide(ctx, cfg.SchedAddr, resp.Ticket, choice); err != nil {
+		if direct != nil {
+			_ = direct.Close()
+		}
 		return nil, err
 	}
 
-	var relay net.Conn
-	var stream *udpStream
+	r := &route{ticket: resp.Ticket, path: choice.Via}
 	switch choice.Kind {
 	case "udp":
-		if punchAddr == nil {
-			return nil, errors.New("punch did not return a peer address")
-		}
-		stream = newUDPStream(punch, punchAddr)
+		r.conn = newUDPStream(punch, punchAddr)
 		closePunch = false
 	case "tcp":
-		// The accepted mount connection dials the routable candidate directly.
+		r.conn = direct
 	default:
-		relay, err = redeem(ctx, cfg.SchedAddr, resp.Ticket, "client")
-		if err != nil {
-			return nil, err
-		}
+		r.conn, err = redeem(ctx, cfg.SchedAddr, resp.Ticket, "client")
 	}
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		if relay != nil {
-			_ = relay.Close()
-		}
 		return nil, err
 	}
-	_, cancel := context.WithCancel(context.Background())
-	go acceptLocal(ln, choice, relay, stream, cfg.Meter)
-	done := make(chan struct{})
-	var closeOnce sync.Once
-	endpoint := &Endpoint{
-		Addr:   ln.Addr().String(),
-		Ticket: resp.Ticket,
-		Path:   choice.Via,
-		done:   done,
-		Close: func() error {
-			var closeErr error
-			closeOnce.Do(func() {
-				cancel()
-				closeErr = ln.Close()
-				if relay != nil {
-					_ = relay.Close()
-				}
-				if stream != nil {
-					_ = stream.Close()
-				} else {
-					_ = punch.Close()
-				}
-				close(done)
-			})
-			return closeErr
-		},
-	}
-	closePunch = false
-	return endpoint, nil
+	return r, nil
 }
 
 func sendDecide(ctx context.Context, schedAddr, ticket string, choice Choice) error {
@@ -434,11 +436,11 @@ func redeem(ctx context.Context, schedAddr, ticket, role string) (net.Conn, erro
 		}
 		return nil, errors.New(resp.Error)
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return prefixConn{Conn: conn, reader: reader}, nil
 }
 
-func probeTCP(ctx context.Context, addrs []string, timeout time.Duration) []string {
-	var open []string
+func probeTCP(ctx context.Context, addrs []string, timeout time.Duration) ([]string, net.Conn) {
 	for _, addr := range addrs {
 		if addr == "" {
 			continue
@@ -448,49 +450,39 @@ func probeTCP(ctx context.Context, addrs []string, timeout time.Duration) []stri
 		if err != nil {
 			continue
 		}
-		_ = conn.Close()
-		open = append(open, addr)
+		// Reuse the successful dial for the data stream.
+		return []string{addr}, conn
 	}
-	return open
+	return nil, nil
 }
 
-func acceptLocal(ln net.Listener, choice Choice, relay net.Conn, stream *udpStream, meter *Service) {
-	var used atomic.Bool
+func acceptLocal(ctx context.Context, ln net.Listener, cfg JoinConfig, first *route) {
+	var active sync.WaitGroup
+	defer active.Wait()
 	for {
-		conn, err := ln.Accept()
+		local, err := ln.Accept()
 		if err != nil {
+			if first != nil {
+				_ = first.conn.Close()
+			}
 			return
 		}
-		go func(conn net.Conn) {
-			defer conn.Close()
-			if !used.CompareAndSwap(false, true) {
-				return
-			}
-			var peer func(int)
-			switch choice.Kind {
-			case "tcp":
-				remote, err := net.DialTimeout("tcp", choice.Addr, 3*time.Second)
+		upstream := first
+		first = nil
+		active.Go(func() {
+			defer local.Close()
+			if upstream == nil {
+				next, err := attachRoute(ctx, cfg)
 				if err != nil {
 					return
 				}
-				if meter != nil {
-					peer = meter.addPeer
-				}
-				splice(conn, remote, peer)
-			case "udp":
-				if stream == nil {
-					return
-				}
-				if meter != nil {
-					peer = meter.addPeer
-				}
-				splice(conn, stream, peer)
-			default:
-				if relay == nil {
-					return
-				}
-				splice(conn, relay, nil)
+				upstream = next
 			}
-		}(conn)
+			var peer func(int)
+			if upstream.path == "peer" && cfg.Meter != nil {
+				peer = cfg.Meter.addPeer
+			}
+			spliceContext(ctx, local, upstream.conn, peer)
+		})
 	}
 }

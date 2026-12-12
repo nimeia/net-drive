@@ -126,14 +126,29 @@ func (s RuntimeState) recoverySnapshot(sessionID uint64) RecoverySnapshot {
 	}
 }
 
+// Bound the optional browsing history. Live handles, cursors and watches
+// have separate recovery records and are never evicted by a directory walk.
+const maxTrackedNodes = 4 * protocol.MaxRecoveryItems
+
+func (s *RuntimeState) rememberNode(id uint64) {
+	if id == 0 {
+		return
+	}
+	if _, exists := s.TrackedNodes[id]; exists {
+		return
+	}
+	if len(s.TrackedNodes) >= maxTrackedNodes {
+		clear(s.TrackedNodes)
+		s.TrackedNodes[1] = struct{}{}
+	}
+	s.TrackedNodes[id] = struct{}{}
+}
+
 func (c *Client) trackNodeIDs(nodeIDs ...uint64) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	for _, nodeID := range nodeIDs {
-		if nodeID == 0 {
-			continue
-		}
-		c.state.TrackedNodes[nodeID] = struct{}{}
+		c.state.rememberNode(nodeID)
 	}
 }
 
@@ -141,9 +156,7 @@ func (c *Client) updateHandle(handle TrackedHandle) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	c.state.TrackedHandles[handle.HandleID] = handle
-	if handle.NodeID != 0 {
-		c.state.TrackedNodes[handle.NodeID] = struct{}{}
-	}
+	c.state.rememberNode(handle.NodeID)
 }
 
 func (c *Client) setHandleDeleteOnClose(handleID uint64, enabled bool) {
@@ -202,9 +215,7 @@ func (c *Client) updateDirCursor(cursor TrackedDirCursor) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	c.state.TrackedDirCursors[cursor.DirCursorID] = cursor
-	if cursor.NodeID != 0 {
-		c.state.TrackedNodes[cursor.NodeID] = struct{}{}
-	}
+	c.state.rememberNode(cursor.NodeID)
 }
 
 func (c *Client) removeDirCursor(dirCursorID uint64) {
@@ -217,9 +228,7 @@ func (c *Client) updateWatch(watch TrackedWatch) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	c.state.TrackedWatches[watch.WatchID] = watch
-	if watch.NodeID != 0 {
-		c.state.TrackedNodes[watch.NodeID] = struct{}{}
-	}
+	c.state.rememberNode(watch.NodeID)
 }
 
 func (c *Client) removeWatch(watchID uint64) {
@@ -286,9 +295,7 @@ func (c *Client) applyRecoveredHandlesWithSpecs(results []protocol.RecoverHandle
 			DeleteOnClose: result.DeleteOnClose || previous.DeleteOnClose,
 			LastKnownSize: result.Size,
 		}
-		if result.NodeID != 0 {
-			c.state.TrackedNodes[result.NodeID] = struct{}{}
-		}
+		c.state.rememberNode(result.NodeID)
 	}
 }
 
@@ -338,9 +345,7 @@ func (c *Client) applyResubscribedWatchesWithSpecs(results []protocol.Resubscrib
 			LastAckedSeq: max(previous.LastAckedSeq, result.AckedSeq),
 			LastSeenSeq:  max(previous.LastSeenSeq, result.StartSeq),
 		}
-		if previous.NodeID != 0 {
-			c.state.TrackedNodes[previous.NodeID] = struct{}{}
-		}
+		c.state.rememberNode(previous.NodeID)
 	}
 }
 
@@ -352,10 +357,8 @@ func (c *Client) applyRevalidatedNodes(entries []protocol.RevalidateEntry) {
 			delete(c.state.TrackedNodes, entry.NodeID)
 			continue
 		}
-		c.state.TrackedNodes[entry.NodeID] = struct{}{}
-		if entry.Entry.ParentNodeID != 0 {
-			c.state.TrackedNodes[entry.Entry.ParentNodeID] = struct{}{}
-		}
+		c.state.rememberNode(entry.NodeID)
+		c.state.rememberNode(entry.Entry.ParentNodeID)
 	}
 }
 
@@ -371,9 +374,7 @@ func (c *Client) applyRecoveredDirCursors(results []protocol.RecoverDirCursorRes
 			DirCursorID: result.DirCursorID,
 			NodeID:      result.NodeID,
 		}
-		if result.NodeID != 0 {
-			c.state.TrackedNodes[result.NodeID] = struct{}{}
-		}
+		c.state.rememberNode(result.NodeID)
 	}
 }
 

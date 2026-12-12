@@ -92,7 +92,7 @@ func TestServerSnapshotRuntimeIncludesCountsAndLockSamples(t *testing.T) {
 	}
 }
 
-func TestMetadataRuntimeSnapshotPrunesExpiredCaches(t *testing.T) {
+func TestMetadataCleanupIsIndependentOfRuntimeSampling(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("demo"), 0o644); err != nil {
 		t.Fatalf("WriteFile(README.md) error = %v", err)
@@ -112,6 +112,11 @@ func TestMetadataRuntimeSnapshotPrunesExpiredCaches(t *testing.T) {
 	backend.smallFileCache["stale.txt"] = smallFileCacheEntry{data: []byte("stale"), expiresAt: fakeNow.Add(-time.Second)}
 	backend.mu.Unlock()
 
+	before := backend.RuntimeSnapshot()
+	if before.Diagnostics.CachePrune.Count != 0 || before.AttrCache == 0 {
+		t.Fatalf("sampling changed the caches: %+v", before)
+	}
+	backend.pruneExpiredCaches(fakeNow)
 	snap := backend.RuntimeSnapshot()
 	if snap.AttrCache != 0 || snap.NegativeCache != 0 || snap.DirSnapshots != 0 || snap.SmallFileCache != 0 {
 		t.Fatalf("RuntimeSnapshot() = %+v, want expired caches pruned", snap)

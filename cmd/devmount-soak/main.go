@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/pprof"
 	"sort"
 	"strings"
 	"sync"
@@ -199,16 +200,24 @@ type sample struct {
 }
 
 type reportData struct {
-	Duration       time.Duration
-	BaseGoroutines int
-	EndGoroutines  int
-	Errors         int64
-	WatchEvents    int64
-	Samples        []sample
-	Metrics        []metricSummary
+	OpenDiagnostics server.MetadataDiagnosticsSnapshot
+	Duration        time.Duration
+	BaseGoroutines  int
+	EndGoroutines   int
+	Errors          int64
+	WatchEvents     int64
+	Samples         []sample
+	Metrics         []metricSummary
 }
 
 func main() {
+	if err := runSoak(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func runSoak() error {
 	duration := flag.Duration("duration", 3*time.Minute, "soak duration")
 	sampleInterval := flag.Duration("sample-interval", time.Second, "runtime sample interval")
 	browseWorkers := flag.Int("browse-workers", 4, "browse worker count")
@@ -220,6 +229,7 @@ func main() {
 	enableDelayedWrite := flag.Bool("fault-delayed-write", true, "enable delayed byte-wise frame writes")
 	csvPath := flag.String("csv", filepath.ToSlash(filepath.Join("dist", "stress", "sampled-soak-samples.csv")), "csv output path")
 	reportPath := flag.String("report", filepath.ToSlash(filepath.Join("dist", "stress", "sampled-soak-report.md")), "markdown report path")
+	failureStacks := flag.String("failure-stacks", "", "optional path to save goroutine stacks on the first worker failure")
 	dryRun := flag.Bool("dry-run", false, "print planned configuration and exit")
 	flag.Parse()
 
@@ -233,7 +243,10 @@ func main() {
 		fmt.Printf("faults slow_client=%v half_close=%v delayed_write=%v\n", *enableSlowClient, *enableHalfClose, *enableDelayedWrite)
 		fmt.Printf("csv=%s\n", *csvPath)
 		fmt.Printf("report=%s\n", *reportPath)
-		return
+		if *failureStacks != "" {
+			fmt.Printf("failure_stacks=%s\n", *failureStacks)
+		}
+		return nil
 	}
 
 	must(os.MkdirAll(filepath.Dir(*csvPath), 0o755))
@@ -275,7 +288,11 @@ func main() {
 			defer wg.Done()
 			if err := fn(ctx); err != nil {
 				fmt.Fprintf(os.Stderr, "worker error: %v\n", err)
-				errorsSeen.Add(1)
+				if errorsSeen.Add(1) == 1 && *failureStacks != "" {
+					if err := writeFailureStacks(*failureStacks); err != nil {
+						fmt.Fprintf(os.Stderr, "save goroutine stacks: %v\n", err)
+					}
+				}
 			}
 		}()
 	}
@@ -444,17 +461,35 @@ loop:
 	case err := <-serveErr:
 		if err != nil && !strings.Contains(err.Error(), "use of closed network connection") {
 			fmt.Fprintf(os.Stderr, "serve error: %v\n", err)
+			errorsSeen.Add(1)
 		}
-	default:
+	case <-time.After(10 * time.Second):
+		fmt.Fprintln(os.Stderr, "serve shutdown timed out")
+		errorsSeen.Add(1)
 	}
-	time.Sleep(100 * time.Millisecond)
 	endG := runtime.NumGoroutine()
 
 	must(writeCSV(*csvPath, samples))
-	must(writeReport(*reportPath, reportData{Duration: time.Since(startedAt), BaseGoroutines: baseG, EndGoroutines: endG, Errors: errorsSeen.Load(), WatchEvents: watchEvents.Load(), Samples: samples, Metrics: metrics.summarize()}))
+	must(writeReport(*reportPath, reportData{OpenDiagnostics: srv.SnapshotRuntime(time.Now()).Metadata.Diagnostics, Duration: time.Since(startedAt), BaseGoroutines: baseG, EndGoroutines: endG, Errors: errorsSeen.Load(), WatchEvents: watchEvents.Load(), Samples: samples, Metrics: metrics.summarize()}))
 
 	fmt.Printf("sampled soak finished: duration=%s errors=%d watch_events=%d goroutines_before=%d goroutines_after=%d\n", time.Since(startedAt), errorsSeen.Load(), watchEvents.Load(), baseG, endG)
 	fmt.Printf("csv=%s\nreport=%s\n", *csvPath, *reportPath)
+	if n := errorsSeen.Load(); n > 0 {
+		return fmt.Errorf("soak failed with %d errors", n)
+	}
+	return nil
+}
+
+func writeFailureStacks(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return pprof.Lookup("goroutine").WriteTo(f, 2)
 }
 
 func seedWorkspace(root string) {
@@ -733,6 +768,7 @@ func saveWorker(ctx context.Context, addr, id string, metrics *metricStore) erro
 		finalName := fmt.Sprintf("%s-%04d.txt", id, iter)
 		parts := []string{fmt.Sprintf("worker=%s\n", id), fmt.Sprintf("iter=%d\n", iter), "payload=line-1\n", "payload=line-2\n"}
 		started := time.Now()
+		saveStart := started
 		createResp, err := cli.Create(cli.RootNodeID, tmpName, false)
 		metrics.add("create", time.Since(started))
 		if err != nil {
@@ -767,6 +803,7 @@ func saveWorker(ctx context.Context, addr, id string, metrics *metricStore) erro
 		}
 		metrics.add("rename", time.Since(started))
 		started = time.Now()
+		verifyStart := started
 		lookup, err := cli.Lookup(cli.RootNodeID, finalName)
 		metrics.add("lookup_saved", time.Since(started))
 		if err != nil {
@@ -784,7 +821,8 @@ func saveWorker(ctx context.Context, addr, id string, metrics *metricStore) erro
 		if err != nil {
 			return fmt.Errorf("%s read_saved(%s): %w", id, finalName, err)
 		}
-		if !strings.Contains(string(readResp.Data), fmt.Sprintf("worker=%s", id)) {
+		metrics.add("verify_saved", time.Since(verifyStart))
+		if string(readResp.Data) != strings.Join(parts, "") || !readResp.EOF {
 			return fmt.Errorf("%s read_saved(%s): verification failed", id, finalName)
 		}
 		started = time.Now()
@@ -793,6 +831,7 @@ func saveWorker(ctx context.Context, addr, id string, metrics *metricStore) erro
 			return fmt.Errorf("%s close_saved(%s): %w", id, finalName, err)
 		}
 		metrics.add("close_saved", time.Since(started))
+		metrics.add("save_roundtrip", time.Since(saveStart))
 		iter++
 	}
 	return nil
@@ -1050,12 +1089,26 @@ func writeReport(path string, data reportData) error {
 		return err
 	}
 	defer f.Close()
-	fmt.Fprintf(f, "# Iter 47 sampled soak report\n\n")
+	fmt.Fprintf(f, "# Sampled soak report\n\n")
 	fmt.Fprintf(f, "- duration: %s\n", data.Duration)
 	fmt.Fprintf(f, "- errors: %d\n", data.Errors)
 	fmt.Fprintf(f, "- watch events: %d\n", data.WatchEvents)
 	fmt.Fprintf(f, "- goroutines before: %d\n", data.BaseGoroutines)
 	fmt.Fprintf(f, "- goroutines after: %d\n\n", data.EndGoroutines)
+	fmt.Fprintln(f, "## Server file open timings (all opens)")
+	for _, stage := range []struct {
+		name  string
+		stats server.DurationSnapshot
+	}{
+		{"open_path", data.OpenDiagnostics.OpenPath},
+		{"open_syscall", data.OpenDiagnostics.OpenSyscall},
+		{"open_stat", data.OpenDiagnostics.OpenStat},
+	} {
+		if n := stage.stats.Count; n > 0 {
+			fmt.Fprintf(f, "- %s count=%d mean=%v over10ms=%d max=%v\n", stage.name, n, stage.stats.Total/time.Duration(n), stage.stats.Over10ms, stage.stats.Max)
+		}
+	}
+	fmt.Fprintln(f)
 	if len(data.Samples) > 0 {
 		first := data.Samples[0]
 		last := data.Samples[len(data.Samples)-1]

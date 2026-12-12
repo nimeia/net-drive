@@ -3,9 +3,10 @@ package protocol
 import "time"
 
 const (
-	Magic              = "DMNT"
-	Version      uint8 = 1
-	HeaderLength       = 32
+	Magic                  = "DMNT"
+	Version          uint8 = 1
+	HeaderLength           = 32
+	MaxRecoveryItems       = 1024
 )
 
 type Channel uint8
@@ -95,7 +96,12 @@ const (
 	FlagAckRequired
 	FlagReplay
 	FlagCompressed
+	FlagBinary
 )
+
+// FeatureBinaryData enables fixed-width big-endian read/write messages on
+// channel Data. JSON remains the default, including for all error responses.
+const FeatureBinaryData = "binary-data-v1"
 
 type Header struct {
 	Magic         [4]byte
@@ -564,7 +570,7 @@ func DefaultCapabilities() CapabilitySet {
 			"create", "write", "flush", "truncate", "rename", "delete-on-close",
 			"watcher-journal", "subscribe", "poll-events", "ack-events", "resync-snapshot", "unsubscribe",
 			"recover-handles", "revalidate-cache", "resubscribe-watch",
-			"recover-dir-cursors",
+			"recover-dir-cursors", FeatureBinaryData,
 		},
 	}
 }

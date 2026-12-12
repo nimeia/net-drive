@@ -16,12 +16,11 @@ func TestMaintainSessionReconnectsAndRecoversTrackedObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
 
 	srv := server.New(ln.Addr().String())
 	srv.AuthToken = testAuthToken
 	srv.RootPath = t.TempDir()
-	go func() { _ = srv.Serve(ln) }()
+	serveTestWorkspace(t, srv, ln)
 
 	cli := client.New(ln.Addr().String())
 	if err := cli.Connect(); err != nil {

@@ -49,5 +49,14 @@ func writeMsg(conn net.Conn, msg message) error {
 
 func dialScheduler(ctx context.Context, addr string) (net.Conn, error) {
 	dialer := net.Dialer{Timeout: 3 * time.Second}
-	return dialer.DialContext(ctx, "tcp", addr)
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(controlTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	return conn, nil
 }

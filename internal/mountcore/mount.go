@@ -190,7 +190,7 @@ func (m *Mount) GetAttr(path string) (FileInfo, error) {
 }
 
 func (m *Mount) Open(path string) (FileHandle, error) {
-	info, err := m.GetAttr(path)
+	info, err := m.Lookup(path)
 	if err != nil {
 		return FileHandle{}, err
 	}
@@ -201,6 +201,7 @@ func (m *Mount) Open(path string) (FileHandle, error) {
 	if err != nil {
 		return FileHandle{}, err
 	}
+	info.Size = resp.Size
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id := m.allocLocalHandleLocked()
@@ -217,7 +218,7 @@ func (m *Mount) OpenWrite(path string, truncate bool) (FileHandle, error) {
 	if err != nil {
 		return FileHandle{}, err
 	}
-	info, err := m.GetAttr(path)
+	info, err := m.Lookup(path)
 	if err != nil {
 		return FileHandle{}, err
 	}
@@ -228,9 +229,7 @@ func (m *Mount) OpenWrite(path string, truncate bool) (FileHandle, error) {
 	if err != nil {
 		return FileHandle{}, err
 	}
-	if truncate {
-		info.Size = 0
-	}
+	info.Size = resp.Size
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id := m.allocLocalHandleLocked()
@@ -256,7 +255,7 @@ func (m *Mount) Create(path string, overwrite bool) (FileHandle, error) {
 	}
 	parentPath := gopath.Dir(normalized)
 	name := gopath.Base(normalized)
-	parent, err := m.GetAttr(parentPath)
+	parent, err := m.Lookup(parentPath)
 	if err != nil {
 		return FileHandle{}, err
 	}
@@ -278,7 +277,7 @@ func (m *Mount) Create(path string, overwrite bool) (FileHandle, error) {
 }
 
 func (m *Mount) OpenDirectory(path string) (DirectoryHandle, error) {
-	info, err := m.GetAttr(path)
+	info, err := m.Lookup(path)
 	if err != nil {
 		return DirectoryHandle{}, err
 	}
@@ -455,11 +454,11 @@ func (m *Mount) Rename(srcPath, dstPath string, replace bool) (FileInfo, error) 
 	if src == "/" || dst == "/" {
 		return FileInfo{}, fmt.Errorf("cannot rename mount root")
 	}
-	srcParent, err := m.GetAttr(gopath.Dir(src))
+	srcParent, err := m.Lookup(gopath.Dir(src))
 	if err != nil {
 		return FileInfo{}, err
 	}
-	dstParent, err := m.GetAttr(gopath.Dir(dst))
+	dstParent, err := m.Lookup(gopath.Dir(dst))
 	if err != nil {
 		return FileInfo{}, err
 	}
@@ -525,7 +524,7 @@ func (m *Mount) CreateDirectory(path string) (FileInfo, error) {
 		return FileInfo{}, fmt.Errorf("cannot create mount root")
 	}
 	parentPath := gopath.Dir(normalized)
-	parent, err := m.GetAttr(parentPath)
+	parent, err := m.Lookup(parentPath)
 	if err != nil {
 		return FileInfo{}, err
 	}
@@ -556,7 +555,7 @@ func (m *Mount) RemoveDirectory(path string) error {
 		return fmt.Errorf("cannot remove mount root")
 	}
 	parentPath := gopath.Dir(normalized)
-	parent, err := m.GetAttr(parentPath)
+	parent, err := m.Lookup(parentPath)
 	if err != nil {
 		return err
 	}
@@ -634,6 +633,18 @@ func (m *Mount) Snapshot() Snapshot {
 }
 
 func (m *Mount) ApplyRecovery(report clientcore.RecoveryReport) {
+	if report.Recreated {
+		m.mu.Lock()
+		clear(m.fileHandles)
+		clear(m.directoryHandles)
+		m.invalidateAllLocked()
+		m.mu.Unlock()
+		return
+	}
+	nodes := make(map[uint64]*protocol.RevalidateEntry, len(report.Nodes))
+	for i := range report.Nodes {
+		nodes[report.Nodes[i].NodeID] = &report.Nodes[i]
+	}
 	recovered := make(map[uint64]protocol.RecoverHandleResult, len(report.Handles))
 	for _, result := range report.Handles {
 		recovered[result.PreviousHandleID] = result
@@ -653,17 +664,23 @@ func (m *Mount) ApplyRecovery(report clientcore.RecoveryReport) {
 		handle.DeleteOnClose = handle.DeleteOnClose || result.DeleteOnClose
 		m.fileHandles[localID] = handle
 	}
-	for _, result := range report.Nodes {
+	if len(nodes) > 0 {
+		expiry := time.Now().Add(m.opts.PathCacheTTL)
 		for path, cached := range m.pathCache {
-			if cached.entry.NodeID != result.NodeID {
-				continue
-			}
-			if !result.Exists || result.Error != "" {
+			result, ok := nodes[cached.entry.NodeID]
+			if !ok || !result.Exists || result.Error != "" ||
+				(cached.entry.NodeID != m.opts.RootNodeID && (result.Entry.Name != cached.entry.Name || result.Entry.ParentNodeID != cached.entry.ParentNodeID)) {
+				if cached.entry.FileType == protocol.FileTypeDirectory && cached.entry.NodeID != m.opts.RootNodeID {
+					// Its children can still have the same name and parent ID,
+					// even though the path leading to that parent has changed.
+					m.invalidateAllLocked()
+					break
+				}
 				delete(m.pathCache, path)
 				continue
 			}
 			cached.entry = result.Entry
-			cached.expiresAt = time.Now().Add(m.opts.PathCacheTTL)
+			cached.expiresAt = expiry
 			m.pathCache[path] = cached
 		}
 	}
@@ -713,6 +730,10 @@ func (m *Mount) InvalidateEvents(events []protocol.WatchEvent) {
 func (m *Mount) InvalidateAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.invalidateAllLocked()
+}
+
+func (m *Mount) invalidateAllLocked() {
 	m.pathCache = map[string]cachedPath{
 		m.cacheKey("/"): {
 			path:      "/",

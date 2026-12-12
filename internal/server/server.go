@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,7 +26,7 @@ const (
 	maxReadSize        = 4 * 1024 * 1024
 	maxWriteSize       = 4 * 1024 * 1024
 	maxDirEntries      = 4096
-	maxRecoveryItems   = 1024
+	maxRecoveryItems   = protocol.MaxRecoveryItems
 )
 
 type Server struct {
@@ -60,6 +61,7 @@ type Server struct {
 
 type connectionState struct {
 	helloDone     bool
+	binaryData    bool
 	authenticated bool
 	principalID   string
 	sessionID     uint64
@@ -142,24 +144,41 @@ func (s *Server) Serve(ln net.Listener) error {
 		}
 		s.Backend = backend
 	}
+	if root, err := os.OpenRoot(s.Backend.resolvedRoot); err == nil {
+		s.Backend.fileRoot = root
+		defer func() {
+			s.Backend.fileRoot = nil
+			_ = root.Close()
+		}()
+	}
 	if s.Journal == nil {
 		s.Journal = newJournalBroker(s.Backend, s.Now, s.JournalRetention)
 	}
-	stopReaper := make(chan struct{})
-	go s.reapExpiredSessions(stopReaper)
+	stop := make(chan struct{})
+	var workers sync.WaitGroup
+	var connections sync.Map
 	if !s.DisableWatch {
 		watcher := newWorkspaceWatcher(s.Backend, s.Journal, s.WatchInterval, s.WatchMaxEntries)
 		if err := watcher.Initialize(); err != nil {
-			close(stopReaper)
-			return err
+			if !errors.Is(err, errWorkspaceScanLimit) {
+				return err
+			}
+			log.Printf("workspace watcher degraded: %v", err)
 		}
 		s.workspaceWatcher = watcher
-		go watcher.Run(stopReaper)
+		workers.Go(func() { watcher.Run(stop) })
 	}
+	workers.Go(func() { s.reapExpiredSessions(stop) })
 	s.running.Store(true)
 	defer func() {
 		s.running.Store(false)
-		close(stopReaper)
+		close(stop)
+		// Wake idle decoders and drain requests before releasing their handles.
+		connections.Range(func(key, _ any) bool {
+			_ = key.(net.Conn).Close()
+			return true
+		})
+		workers.Wait()
 		s.Backend.CloseAll()
 		s.Journal.CloseAll()
 	}()
@@ -182,7 +201,11 @@ func (s *Server) Serve(ln net.Listener) error {
 			_ = conn.Close()
 			continue
 		}
-		go s.handleConn(conn)
+		connections.Store(conn, struct{}{})
+		workers.Go(func() {
+			defer connections.Delete(conn)
+			s.handleConn(conn)
+		})
 	}
 }
 
@@ -211,6 +234,7 @@ func (s *Server) reapExpiredSessions(stop <-chan struct{}) {
 	for {
 		select {
 		case <-ticker.C:
+			s.Backend.pruneExpiredCaches(s.Backend.now())
 			for _, sessionID := range s.SessionManager.MarkExpiredForCleanup(s.Now()) {
 				if s.Backend != nil {
 					s.Backend.CloseSession(sessionID)
@@ -248,8 +272,11 @@ func (s *Server) handleConn(conn net.Conn) {
 
 func (s *Server) dispatch(conn net.Conn, state *connectionState, header protocol.Header, payload []byte) {
 	s.totalRequests.Add(1)
-	if header.Flags != protocol.FlagRequest {
-		s.writeError(conn, header, protocol.ErrInvalidRequest, "request flag required", false, nil)
+	binaryRequest := state.binaryData && header.Channel == protocol.ChannelData &&
+		(header.Opcode == protocol.OpcodeReadReq || header.Opcode == protocol.OpcodeWriteReq) &&
+		header.Flags == protocol.FlagRequest|protocol.FlagBinary
+	if header.Flags != protocol.FlagRequest && !binaryRequest {
+		s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid request flags or unsupported encoding", false, nil)
 		return
 	}
 	switch header.Channel {
@@ -284,13 +311,13 @@ func (s *Server) noteConnectionFault(err error) {
 	if err == nil {
 		return
 	}
-	suppressed := s.Faults != nil && s.Faults.observeSuppressed(err)
-	if !suppressed && s.Faults != nil {
+	if s.Faults != nil {
+		if s.Faults.observeSuppressed(err) {
+			return
+		}
 		s.Faults.observeLogged()
 	}
-	if !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) && !isExpectedReadTimeout(err) {
-		log.Printf("decode frame error: %v", err)
-	}
+	log.Printf("decode frame error: %v", err)
 }
 
 func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header protocol.Header, payload []byte) {
@@ -324,6 +351,7 @@ func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header p
 			return
 		}
 		state.helloDone = true
+		state.binaryData = slices.Contains(req.Capabilities.Features, protocol.FeatureBinaryData)
 		resp := protocol.HelloResp{
 			ServerName:              state.serverName,
 			ServerVersion:           state.serverVersion,
@@ -627,7 +655,7 @@ func (s *Server) dispatchData(conn net.Conn, header protocol.Header, payload []b
 			return
 		}
 		if req.Truncate {
-			if snapshot, snapErr := s.Backend.HandleSnapshotForSession(header.SessionID, handleID); snapErr == nil {
+			if snapshot, snapErr := s.Backend.HandleSnapshotForSession(header.SessionID, handleID); snapErr == nil && !snapshot.PathDetached {
 				s.appendEvent(protocol.WatchEvent{EventType: protocol.EventContentChanged, NodeID: snapshot.NodeID, ParentNodeID: snapshot.ParentNodeID, Name: snapshot.Name, Path: filepath.ToSlash(snapshot.RelPath)})
 			}
 		}
@@ -647,7 +675,7 @@ func (s *Server) dispatchData(conn net.Conn, header protocol.Header, payload []b
 		s.appendEvent(protocol.WatchEvent{EventType: protocol.EventCreate, NodeID: entry.NodeID, ParentNodeID: entry.ParentNodeID, Name: entry.Name, Path: relPath})
 		s.writeResponse(conn, header, protocol.OpcodeCreateResp, header.SessionID, protocol.CreateResp{Entry: entry, HandleID: handleID})
 	case protocol.OpcodeReadReq:
-		req, err := transport.DecodePayload[protocol.ReadReq](payload)
+		req, err := transport.DecodeReadRequest(header, payload)
 		if err != nil {
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid read payload", false, nil)
 			return
@@ -663,7 +691,7 @@ func (s *Server) dispatchData(conn net.Conn, header protocol.Header, payload []b
 		}
 		s.writeResponse(conn, header, protocol.OpcodeReadResp, header.SessionID, protocol.ReadResp{Data: data, EOF: eof, Offset: req.Offset})
 	case protocol.OpcodeWriteReq:
-		req, err := transport.DecodePayload[protocol.WriteReq](payload)
+		req, err := transport.DecodeWriteRequest(header, payload)
 		if err != nil {
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid write payload", false, nil)
 			return
@@ -674,7 +702,7 @@ func (s *Server) dispatchData(conn net.Conn, header protocol.Header, payload []b
 		}
 		written, newSize, err := s.Backend.WriteFileForSession(header.SessionID, req.HandleID, req.Offset, req.Data)
 		if written > 0 {
-			if snapshot, snapErr := s.Backend.HandleSnapshotForSession(header.SessionID, req.HandleID); snapErr == nil {
+			if snapshot, snapErr := s.Backend.HandleSnapshotForSession(header.SessionID, req.HandleID); snapErr == nil && !snapshot.PathDetached {
 				s.appendEvent(protocol.WatchEvent{EventType: protocol.EventContentChanged, NodeID: snapshot.NodeID, ParentNodeID: snapshot.ParentNodeID, Name: snapshot.Name, Path: filepath.ToSlash(snapshot.RelPath)})
 			}
 		}
@@ -714,7 +742,9 @@ func (s *Server) dispatchData(conn net.Conn, header protocol.Header, payload []b
 			s.writeBackendError(conn, header, err)
 			return
 		}
-		s.appendEvent(protocol.WatchEvent{EventType: protocol.EventContentChanged, NodeID: snapshot.NodeID, ParentNodeID: snapshot.ParentNodeID, Name: snapshot.Name, Path: filepath.ToSlash(snapshot.RelPath)})
+		if !snapshot.PathDetached {
+			s.appendEvent(protocol.WatchEvent{EventType: protocol.EventContentChanged, NodeID: snapshot.NodeID, ParentNodeID: snapshot.ParentNodeID, Name: snapshot.Name, Path: filepath.ToSlash(snapshot.RelPath)})
+		}
 		s.writeResponse(conn, header, protocol.OpcodeTruncateResp, header.SessionID, protocol.TruncateResp{Size: size})
 	case protocol.OpcodeSetDeleteOnCloseReq:
 		req, err := transport.DecodePayload[protocol.SetDeleteOnCloseReq](payload)
@@ -734,11 +764,12 @@ func (s *Server) dispatchData(conn net.Conn, header protocol.Header, payload []b
 			return
 		}
 		snapshot, snapErr := s.Backend.HandleSnapshotForSession(header.SessionID, req.HandleID)
-		if err := s.Backend.CloseHandleForSession(header.SessionID, req.HandleID); err != nil {
+		deleted, err := s.Backend.closeHandleForSession(header.SessionID, req.HandleID)
+		if err != nil {
 			s.writeBackendError(conn, header, err)
 			return
 		}
-		if snapErr == nil && snapshot.DeleteOnClose {
+		if snapErr == nil && deleted {
 			s.appendEvent(protocol.WatchEvent{EventType: protocol.EventDelete, NodeID: snapshot.NodeID, ParentNodeID: snapshot.ParentNodeID, Name: snapshot.Name, Path: filepath.ToSlash(snapshot.RelPath)})
 		}
 		s.writeResponse(conn, header, protocol.OpcodeCloseResp, header.SessionID, protocol.CloseResp{Closed: true})
@@ -852,15 +883,7 @@ func (s *Server) dispatchRecovery(conn net.Conn, header protocol.Header, payload
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "too many nodes to revalidate", false, nil)
 			return
 		}
-		entries := make([]protocol.RevalidateEntry, 0, len(req.NodeIDs))
-		for _, nodeID := range req.NodeIDs {
-			entry, err := s.Backend.RevalidateNode(nodeID)
-			if err != nil {
-				entries = append(entries, protocol.RevalidateEntry{NodeID: nodeID, Exists: false, Error: string(protocolErrorCodeForBackend(err))})
-				continue
-			}
-			entries = append(entries, entry)
-		}
+		entries := s.Backend.revalidateNodes(req.NodeIDs)
 		s.writeResponse(conn, header, protocol.OpcodeRevalidateResp, header.SessionID, protocol.RevalidateResp{Entries: entries})
 	case protocol.OpcodeResubscribeReq:
 		req, err := transport.DecodePayload[protocol.ResubscribeReq](payload)
@@ -951,6 +974,9 @@ func (s *Server) audit(category, action, outcome string, requestID, sessionID ui
 
 func (s *Server) writeResponse(conn net.Conn, reqHeader protocol.Header, opcode protocol.Opcode, sessionID uint64, payload any) {
 	header := protocol.Header{Channel: reqHeader.Channel, Opcode: opcode, Flags: protocol.FlagResponse, RequestID: reqHeader.RequestID, SessionID: sessionID}
+	if opcode == protocol.OpcodeReadResp && reqHeader.Flags&protocol.FlagBinary != 0 {
+		header.Flags |= protocol.FlagBinary
+	}
 	frame, err := transport.EncodeFrame(header, payload)
 	if err != nil {
 		log.Printf("encode response failed: %v", err)

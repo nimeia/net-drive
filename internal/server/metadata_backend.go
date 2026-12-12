@@ -1,11 +1,14 @@
 package server
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -34,6 +37,7 @@ type nodeRecord struct {
 }
 
 type dirCursor struct {
+	recoveredFrom  uint64
 	id             uint64
 	ownerSessionID uint64
 	nodeID         uint64
@@ -41,6 +45,7 @@ type dirCursor struct {
 }
 
 type fileHandle struct {
+	recoveredFrom  uint64
 	mu             sync.RWMutex
 	id             uint64
 	ownerSessionID uint64
@@ -48,6 +53,7 @@ type fileHandle struct {
 	parentID       uint64
 	relPath        string
 	file           *os.File
+	identity       os.FileInfo
 	size           int64
 	writable       bool
 	metadataFresh  bool
@@ -69,6 +75,7 @@ type recoveredCursorKey struct {
 type metadataBackend struct {
 	rootPath     string
 	resolvedRoot string
+	fileRoot     *os.Root // held only while the server is accepting and draining requests
 	now          func() time.Time
 	cacheTTL     time.Duration
 
@@ -128,9 +135,14 @@ func newMetadataBackend(rootPath string) (*metadataBackend, error) {
 		recoveredHandles: make(map[recoveredHandleKey]uint64),
 		recoveredCursors: make(map[recoveredCursorKey]uint64),
 	}
-	b.nextNodeID.Store(1)
-	b.nextCursorID.Store(1000)
-	b.nextHandleID.Store(2000)
+	// Keep 1 as the stable root. Give every backend a fresh number space
+	// so even in-flight references cannot alias new objects after restart.
+	var seed [8]byte
+	_, _ = rand.Read(seed[:])
+	base := binary.LittleEndian.Uint64(seed[:]) >> 1
+	b.nextNodeID.Store(base + 1)
+	b.nextCursorID.Store(base + 1000)
+	b.nextHandleID.Store(base + 2000)
 	b.nodesByID[1] = nodeRecord{id: 1, parentID: 1, relPath: ""}
 	b.nodesByPath[""] = 1
 	if _, err := b.refreshNodeInfo("", 1); err != nil {
@@ -177,29 +189,53 @@ func (b *metadataBackend) Lookup(parentNodeID uint64, name string) (protocol.Nod
 	return b.nodeInfoForPath(childRel, parentNodeID)
 }
 
-func (b *metadataBackend) caseInsensitiveChildName(parentRel, requested string) (string, error) {
-	parentAbs, err := b.secureAbsPath(parentRel, false)
-	if err != nil {
-		return "", err
+func (b *metadataBackend) childNames(parentRel string, requested ...string) ([]string, error) {
+	var dir *os.File
+	var err error
+	if b.fileRoot != nil && parentRel == "" {
+		dir, err = b.fileRoot.Open(".")
 	}
-	entries, err := os.ReadDir(parentAbs)
-	if err != nil {
-		return "", err
+	if dir == nil {
+		parentAbs, resolveErr := b.secureAbsPath(parentRel, false)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		dir, err = os.Open(parentAbs)
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	if names, ok := indexedChildNames(dir, requested); ok {
+		return names, nil
+	}
+	// Matching needs neither per-entry metadata nor sorted names.
+	return dir.Readdirnames(-1)
+}
+
+func matchChildName(names []string, requested string) (string, error) {
 	match := ""
-	for _, entry := range entries {
-		if !strings.EqualFold(entry.Name(), requested) {
+	for _, name := range names {
+		if !strings.EqualFold(name, requested) {
 			continue
 		}
-		if match != "" && match != entry.Name() {
+		if match != "" && match != name {
 			return "", errAccessDenied
 		}
-		match = entry.Name()
+		match = name
 	}
 	if match == "" {
 		return "", os.ErrNotExist
 	}
 	return match, nil
+}
+
+func (b *metadataBackend) caseInsensitiveChildName(parentRel, requested string) (string, error) {
+	names, err := b.childNames(parentRel, requested)
+	if err != nil {
+		return "", err
+	}
+	return matchChildName(names, requested)
 }
 
 func (b *metadataBackend) GetAttr(nodeID uint64) (protocol.NodeInfo, error) {
@@ -261,34 +297,40 @@ func (b *metadataBackend) ReadDirForSession(sessionID, cursorID uint64, cookie u
 func (b *metadataBackend) CloseDir(cursorID uint64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, ok := b.cursors[cursorID]; !ok {
+	cursor, ok := b.cursors[cursorID]
+	if !ok {
 		return os.ErrNotExist
 	}
+	delete(b.recoveredCursors, recoveredCursorKey{cursor.ownerSessionID, cursor.recoveredFrom})
 	delete(b.cursors, cursorID)
 	return nil
 }
 
-func (b *metadataBackend) pruneExpiredCachesLocked(now time.Time) {
+// Bound the number examined per cache on each tick. Go map iteration starts
+// at a varying position, so a large cold cache is reclaimed over several ticks.
+// All cache lookups independently check expiry before returning an entry.
+const pruneBatch = 1024
+
+func (b *metadataBackend) pruneExpiredCaches(now time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	started := time.Now()
 	defer func() { b.diag.cachePrune.observe(time.Since(started)) }()
-	for relPath, entry := range b.attrCache {
-		if now.After(entry.expiresAt) {
-			delete(b.attrCache, relPath)
+	pruneExpired(b.attrCache, now, func(e attrCacheEntry) time.Time { return e.expiresAt })
+	pruneExpired(b.negativeCache, now, func(e negativeCacheEntry) time.Time { return e.expiresAt })
+	pruneExpired(b.dirSnapshots, now, func(e dirSnapshotEntry) time.Time { return e.expiresAt })
+	pruneExpired(b.smallFileCache, now, func(e smallFileCacheEntry) time.Time { return e.expiresAt })
+}
+
+func pruneExpired[K comparable, V any](entries map[K]V, now time.Time, expiry func(V) time.Time) {
+	remaining := pruneBatch
+	for key, entry := range entries {
+		if now.After(expiry(entry)) {
+			delete(entries, key)
 		}
-	}
-	for relPath, entry := range b.negativeCache {
-		if now.After(entry.expiresAt) {
-			delete(b.negativeCache, relPath)
-		}
-	}
-	for nodeID, snapshot := range b.dirSnapshots {
-		if now.After(snapshot.expiresAt) {
-			delete(b.dirSnapshots, nodeID)
-		}
-	}
-	for relPath, entry := range b.smallFileCache {
-		if now.After(entry.expiresAt) {
-			delete(b.smallFileCache, relPath)
+		remaining--
+		if remaining == 0 {
+			break
 		}
 	}
 }
@@ -304,11 +346,7 @@ func (b *metadataBackend) CloseDirForSession(sessionID, cursorID uint64) error {
 		return errAccessDenied
 	}
 	delete(b.cursors, cursorID)
-	for key, recoveredCursorID := range b.recoveredCursors {
-		if recoveredCursorID == cursorID {
-			delete(b.recoveredCursors, key)
-		}
-	}
+	delete(b.recoveredCursors, recoveredCursorKey{sessionID, cursor.recoveredFrom})
 	return nil
 }
 
@@ -318,17 +356,31 @@ func (b *metadataBackend) RecoverDirCursorForSession(sessionID, previousDirCurso
 
 	key := recoveredCursorKey{sessionID: sessionID, previousDirCursorID: previousDirCursorID}
 	if previousDirCursorID != 0 {
-		b.mu.RLock()
+		b.mu.Lock()
 		recoveredCursorID, recovered := b.recoveredCursors[key]
 		recoveredCursor, ok := b.cursors[recoveredCursorID]
-		b.mu.RUnlock()
 		if recovered && ok && recoveredCursor.ownerSessionID == sessionID {
+			b.mu.Unlock()
+			if recoveredCursor.nodeID != nodeID {
+				return 0, errInvalidHandle
+			}
 			return recoveredCursorID, nil
 		}
-		if err := b.CloseDirForSession(sessionID, previousDirCursorID); err != nil &&
-			!errors.Is(err, errInvalidHandle) && !errors.Is(err, errAccessDenied) {
-			return 0, err
+		// Keep the original snapshot so a resumed cookie is still meaningful.
+		if cursor, exists := b.cursors[previousDirCursorID]; exists {
+			defer b.mu.Unlock()
+			if cursor.ownerSessionID != sessionID || cursor.nodeID != nodeID {
+				return 0, errInvalidHandle
+			}
+			delete(b.cursors, previousDirCursorID)
+			delete(b.recoveredCursors, recoveredCursorKey{sessionID, cursor.recoveredFrom})
+			cursor.id = b.nextCursorID.Add(1)
+			cursor.recoveredFrom = previousDirCursorID
+			b.cursors[cursor.id] = cursor
+			b.recoveredCursors[key] = cursor.id
+			return cursor.id, nil
 		}
+		b.mu.Unlock()
 	}
 	cursorID, err := b.OpenDirForSession(sessionID, nodeID)
 	if err != nil {
@@ -336,6 +388,13 @@ func (b *metadataBackend) RecoverDirCursorForSession(sessionID, previousDirCurso
 	}
 	if previousDirCursorID != 0 {
 		b.mu.Lock()
+		cursor, ok := b.cursors[cursorID]
+		if !ok {
+			b.mu.Unlock()
+			return 0, errInvalidHandle
+		}
+		cursor.recoveredFrom = previousDirCursorID
+		b.cursors[cursorID] = cursor
 		b.recoveredCursors[key] = cursorID
 		b.mu.Unlock()
 	}
@@ -446,21 +505,23 @@ func (b *metadataBackend) OpenFile(nodeID uint64, writable, truncate bool) (uint
 	return b.OpenFileForSession(0, nodeID, writable, truncate)
 }
 
-func (b *metadataBackend) OpenFileForSession(sessionID, nodeID uint64, writable, truncate bool) (uint64, int64, error) {
-	rec, err := b.nodeByID(nodeID)
-	if err != nil {
-		return 0, 0, err
+func (b *metadataBackend) openNodeFile(relPath string, writable, truncate bool) (*os.File, error) {
+	// Root.Open resolves and opens relative to the pinned workspace directory
+	// in one operation. Fall back for links with absolute in-tree targets and
+	// to preserve existing error mapping. Mutations use the checked path below.
+	if !writable && b.fileRoot != nil && relPath != "" {
+		start := time.Now()
+		f, err := b.fileRoot.Open(relPath)
+		b.diag.openSyscall.observe(time.Since(start))
+		if err == nil {
+			return f, nil
+		}
 	}
-	abs, err := b.secureAbsPath(rec.relPath, false)
+	started := time.Now()
+	abs, err := b.secureAbsPath(relPath, false)
+	b.diag.openPath.observe(time.Since(started))
 	if err != nil {
-		return 0, 0, err
-	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		return 0, 0, err
-	}
-	if info.IsDir() {
-		return 0, 0, errIsDir
+		return nil, err
 	}
 	flags := os.O_RDONLY
 	if writable {
@@ -469,20 +530,46 @@ func (b *metadataBackend) OpenFileForSession(sessionID, nodeID uint64, writable,
 			flags |= os.O_TRUNC
 		}
 	}
+	started = time.Now()
 	f, err := openFileShared(abs, flags, 0)
+	b.diag.openSyscall.observe(time.Since(started))
 	if err != nil {
-		if os.IsPermission(err) {
-			return 0, 0, errAccessDenied
+		// Windows can reject a directory before returning a handle.
+		if info, statErr := os.Stat(abs); statErr == nil && info.IsDir() {
+			return nil, errIsDir
 		}
+		if os.IsPermission(err) {
+			return nil, errAccessDenied
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+func (b *metadataBackend) OpenFileForSession(sessionID, nodeID uint64, writable, truncate bool) (uint64, int64, error) {
+	rec, err := b.nodeByID(nodeID)
+	if err != nil {
 		return 0, 0, err
 	}
-	currentSize := info.Size()
-	if truncate {
-		currentSize = 0
+	f, err := b.openNodeFile(rec.relPath, writable, truncate)
+	if err != nil {
+		return 0, 0, err
 	}
+	started := time.Now()
+	identity, err := f.Stat()
+	b.diag.openStat.observe(time.Since(started))
+	if err != nil {
+		_ = f.Close()
+		return 0, 0, err
+	}
+	if identity.IsDir() {
+		_ = f.Close()
+		return 0, 0, errIsDir
+	}
+	currentSize := identity.Size()
 	handleID := b.nextHandleID.Add(1)
 	b.mu.Lock()
-	b.handles[handleID] = &fileHandle{id: handleID, ownerSessionID: sessionID, nodeID: nodeID, parentID: rec.parentID, relPath: rec.relPath, file: f, size: currentSize, writable: writable}
+	b.handles[handleID] = &fileHandle{id: handleID, ownerSessionID: sessionID, nodeID: nodeID, parentID: rec.parentID, relPath: rec.relPath, file: f, identity: identity, size: currentSize, writable: writable}
 	b.mu.Unlock()
 	if writable || truncate {
 		b.cacheGeneration.Add(1)
@@ -547,20 +634,24 @@ func (b *metadataBackend) CreateFileForSession(sessionID, parentNodeID uint64, n
 		}
 		return protocol.NodeInfo{}, 0, err
 	}
-	nodeID := b.ensureNode(relPath, parentNodeID)
-	handleID := b.nextHandleID.Add(1)
-	b.cacheGeneration.Add(1)
-	b.mu.Lock()
-	b.handles[handleID] = &fileHandle{id: handleID, ownerSessionID: sessionID, nodeID: nodeID, parentID: parentNodeID, relPath: relPath, file: f, size: 0, writable: true}
-	b.mu.Unlock()
-	b.invalidateEntry(relPath)
-	entry, err := b.refreshNodeInfo(relPath, parentNodeID)
+	identity, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		b.invalidateDirSnapshot(parentNodeID)
+		b.invalidatePath(relPath, parentNodeID)
 		return protocol.NodeInfo{}, 0, err
 	}
-	b.upsertCachedDirSnapshot(parentNodeID, entry)
+	nodeID := b.ensureNode(relPath, parentNodeID)
+	handleID := b.nextHandleID.Add(1)
+	// The newly opened handle already supplied authoritative attributes.
+	// Publish the creation and its cache entry together, without reopening it.
+	entry := nodeInfoFromStat(nodeID, parentNodeID, identity)
+	entry.Name = filepath.Base(relPath)
+	b.mu.Lock()
+	b.cacheGeneration.Add(1)
+	b.handles[handleID] = &fileHandle{id: handleID, ownerSessionID: sessionID, nodeID: nodeID, parentID: parentNodeID, relPath: relPath, file: f, identity: identity, size: identity.Size(), writable: true}
+	delete(b.smallFileCache, relPath)
+	b.publishEntryLocked(relPath, entry)
+	b.mu.Unlock()
 	return entry, handleID, nil
 }
 
@@ -581,32 +672,28 @@ func (b *metadataBackend) ReadFileForSession(sessionID, handleID uint64, offset 
 	if offset < 0 {
 		return nil, false, fmt.Errorf("invalid offset")
 	}
-	if !h.writable {
-		if data, ok := b.cachedSmallFileData(h.relPath); ok {
+	if !h.writable && !h.pathDetached {
+		entry, ok := b.cachedSmallFile(h.relPath)
+		if ok && os.SameFile(h.identity, entry.identity) {
 			b.stats.smallFileHits.Add(1)
-			if offset > int64(len(data)) {
-				return []byte{}, true, nil
+		} else {
+			b.stats.smallFileMisses.Add(1)
+			// Fill from the already opened handle. Reopening its path can
+			// switch files after an external editor replaces the name.
+			ok = false
+			if b.profile.IsSmallFileCandidate(h.relPath, protocol.NodeInfo{FileType: protocol.FileTypeFile, Size: h.size}) {
+				entry, ok, _ = b.cacheOpenFile(h.relPath, h.file, b.cacheGeneration.Load())
 			}
-			end := int(offset) + int(length)
-			if length == 0 || end > len(data) {
-				end = len(data)
-			}
-			slice := append([]byte(nil), data[offset:int64(end)]...)
-			eof := int64(end) >= int64(len(data))
-			return slice, eof, nil
 		}
-		b.stats.smallFileMisses.Add(1)
-		if data, ok, err := b.loadSmallFileCache(h.relPath); err == nil && ok {
-			if offset > int64(len(data)) {
+		if ok {
+			if offset >= int64(len(entry.data)) {
 				return []byte{}, true, nil
 			}
-			end := int(offset) + int(length)
-			if length == 0 || end > len(data) {
-				end = len(data)
+			end := int64(len(entry.data))
+			if length != 0 {
+				end = min(end, offset+int64(length))
 			}
-			slice := append([]byte(nil), data[offset:int64(end)]...)
-			eof := int64(end) >= int64(len(data))
-			return slice, eof, nil
+			return append([]byte(nil), entry.data[offset:end]...), end == int64(len(entry.data)), nil
 		}
 	}
 	if length == 0 {
@@ -654,7 +741,9 @@ func (b *metadataBackend) WriteFileForSession(sessionID, handleID uint64, offset
 	}
 	newSize := h.size
 	h.metadataFresh = false
-	b.invalidateEntry(h.relPath)
+	if !h.pathDetached {
+		b.invalidateEntry(h.relPath)
+	}
 	b.diag.writeFinalize.observe(time.Since(started))
 	return n, newSize, nil
 }
@@ -696,30 +785,29 @@ func (b *metadataBackend) FlushHandleForSession(sessionID, handleID uint64) erro
 }
 
 func (b *metadataBackend) publishHandleMetadata(h *fileHandle) error {
+	if h.pathDetached {
+		return nil
+	}
 	info, err := h.file.Stat()
 	if err != nil {
 		b.invalidateDirSnapshot(h.parentID)
 		return err
 	}
-	fileType := protocol.FileTypeFile
-	if info.IsDir() {
-		fileType = protocol.FileTypeDirectory
-	}
-	entry := protocol.NodeInfo{
-		NodeID:       h.nodeID,
-		ParentNodeID: h.parentID,
-		Name:         info.Name(),
-		FileType:     fileType,
-		Size:         info.Size(),
-		Mode:         uint32(info.Mode()),
-		ModTime:      protocol.NowRFC3339(info.ModTime()),
-	}
+	entry := nodeInfoFromStat(h.nodeID, h.parentID, info)
+	entry.Name = filepath.Base(h.relPath)
 	b.mu.Lock()
-	delete(b.negativeCache, h.relPath)
-	b.attrCache[h.relPath] = attrCacheEntry{info: entry, expiresAt: b.now().Add(b.cacheTTL)}
+	b.publishEntryLocked(h.relPath, entry)
 	b.mu.Unlock()
-	b.upsertCachedDirSnapshot(h.parentID, entry)
 	return nil
+}
+
+func (b *metadataBackend) publishEntryLocked(relPath string, entry protocol.NodeInfo) {
+	if b.nodesByPath[relPath] != entry.NodeID {
+		return
+	}
+	delete(b.negativeCache, relPath)
+	b.attrCache[relPath] = attrCacheEntry{info: entry, expiresAt: b.now().Add(b.cacheTTL)}
+	b.upsertCachedDirSnapshotLocked(entry.ParentNodeID, entry)
 }
 
 func (b *metadataBackend) TruncateHandle(handleID uint64, size int64) (int64, error) {
@@ -747,8 +835,10 @@ func (b *metadataBackend) TruncateHandleForSession(sessionID, handleID uint64, s
 	}
 	h.size = size
 	h.metadataFresh = true
-	b.invalidateEntry(h.relPath)
-	b.refreshNodeInfoAndPatchParent(h.relPath, h.parentID)
+	if !h.pathDetached {
+		b.invalidateEntry(h.relPath)
+		b.refreshNodeInfoAndPatchParent(h.relPath, h.parentID)
+	}
 	return size, nil
 }
 
@@ -775,59 +865,66 @@ func (b *metadataBackend) CloseHandle(handleID uint64) error {
 }
 
 func (b *metadataBackend) CloseHandleForSession(sessionID, handleID uint64) error {
+	_, err := b.closeHandleForSession(sessionID, handleID)
+	return err
+}
+
+func (b *metadataBackend) closeHandleForSession(sessionID, handleID uint64) (bool, error) {
 	b.mu.Lock()
 	h, ok := b.handles[handleID]
 	if !ok {
 		b.mu.Unlock()
-		return errInvalidHandle
+		return false, errInvalidHandle
 	}
 	if h.ownerSessionID != sessionID {
 		b.mu.Unlock()
-		return errAccessDenied
+		return false, errAccessDenied
 	}
 	delete(b.handles, handleID)
-	for key, recoveredHandleID := range b.recoveredHandles {
-		if recoveredHandleID == handleID {
-			delete(b.recoveredHandles, key)
-		}
-	}
+	delete(b.recoveredHandles, recoveredHandleKey{sessionID, h.recoveredFrom})
 	b.mu.Unlock()
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
-		return errInvalidHandle
+		return false, errInvalidHandle
 	}
-	closeErr := h.file.Close()
-	if closeErr != nil {
-		return closeErr
+	var deleted bool
+	var deleteErr error
+	if h.deleteOnClose && !h.pathDetached {
+		// Keep the original object alive while validating the name, so the
+		// filesystem cannot reuse its ID for a replacement.
+		var abs string
+		abs, deleteErr = b.secureAbsPath(h.relPath, false)
+		if deleteErr == nil {
+			deleted, deleteErr = removeSameFile(abs, h.identity)
+		}
 	}
 	h.closed = true
+	if err := h.file.Close(); err != nil {
+		return false, err
+	}
 	if h.deleteOnClose {
-		if h.pathDetached {
-			return nil
-		}
-		abs, err := b.secureAbsPath(h.relPath, false)
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if err == nil {
-			err = os.Remove(abs)
-		}
-		if err != nil && !os.IsNotExist(err) {
-			return err
+		if !deleted {
+			if !h.pathDetached {
+				b.invalidatePath(h.relPath, h.parentID)
+			}
+			if os.IsNotExist(deleteErr) {
+				deleteErr = nil
+			}
+			return false, deleteErr
 		}
 		b.removePathMapping(h.relPath)
 		b.invalidateEntry(h.relPath)
 		b.removeCachedDirSnapshotEntry(h.parentID, filepath.Base(h.relPath))
 		b.recordNegative(h.relPath)
-		return nil
+		return true, nil
 	}
-	if h.writable && !h.metadataFresh {
+	if h.writable && !h.metadataFresh && !h.pathDetached {
 		b.invalidateEntry(h.relPath)
 		b.refreshNodeInfoAndPatchParent(h.relPath, h.parentID)
 	}
-	return nil
+	return false, nil
 }
 
 func (b *metadataBackend) CloseSession(sessionID uint64) {
@@ -896,12 +993,22 @@ func (b *metadataBackend) RenamePath(srcParentNodeID uint64, srcName string, dst
 	if err != nil {
 		return protocol.NodeInfo{}, err
 	}
-	actualSrcName, err := b.caseInsensitiveChildName(srcParent.relPath, srcName)
+	names, err := b.childNames(srcParent.relPath, srcName, dstName)
+	if err != nil {
+		return protocol.NodeInfo{}, err
+	}
+	actualSrcName, err := matchChildName(names, srcName)
 	if err != nil {
 		return protocol.NodeInfo{}, err
 	}
 	srcName = actualSrcName
-	actualDstName, dstLookupErr := b.caseInsensitiveChildName(dstParent.relPath, dstName)
+	if srcParentNodeID != dstParentNodeID {
+		names, err = b.childNames(dstParent.relPath, dstName)
+		if err != nil {
+			return protocol.NodeInfo{}, err
+		}
+	}
+	actualDstName, dstLookupErr := matchChildName(names, dstName)
 	sameEntry := dstLookupErr == nil && srcParentNodeID == dstParentNodeID && actualDstName == actualSrcName
 	if dstLookupErr == nil && !sameEntry {
 		if !replace {
@@ -929,7 +1036,8 @@ func (b *metadataBackend) RenamePath(srcParentNodeID uint64, srcName string, dst
 		dstAbs = filepath.Join(dstParentAbs, dstName)
 	}
 	started := time.Now()
-	if _, err := os.Stat(srcAbs); err != nil {
+	srcInfo, err := os.Stat(srcAbs)
+	if err != nil {
 		b.diag.renamePrecheck.observe(time.Since(started))
 		return protocol.NodeInfo{}, err
 	}
@@ -951,11 +1059,12 @@ func (b *metadataBackend) RenamePath(srcParentNodeID uint64, srcName string, dst
 	}
 	b.diag.renameSyscall.observe(time.Since(started))
 	started = time.Now()
-	b.movePathMapping(srcRel, dstRel, dstParentNodeID)
-	b.invalidateEntry(srcRel)
-	b.invalidateEntry(dstRel)
+	b.movePathMapping(srcRel, dstRel, dstParentNodeID, srcInfo.IsDir())
+	if srcRel == dstRel {
+		b.invalidateEntry(srcRel)
+	}
 	b.removeCachedDirSnapshotEntry(srcParentNodeID, srcName)
-	entry, err := b.refreshNodeInfo(dstRel, dstParentNodeID)
+	entry, err := b.refreshRenamedNode(dstRel, dstAbs, dstParentNodeID)
 	if err != nil {
 		b.invalidateDirSnapshot(dstParentNodeID)
 		b.diag.renameFinalize.observe(time.Since(started))
@@ -964,6 +1073,17 @@ func (b *metadataBackend) RenamePath(srcParentNodeID uint64, srcName string, dst
 	b.upsertCachedDirSnapshot(dstParentNodeID, entry)
 	b.diag.renameFinalize.observe(time.Since(started))
 	return entry, nil
+}
+
+func (b *metadataBackend) refreshRenamedNode(relPath, resolvedDestination string, parentID uint64) (protocol.NodeInfo, error) {
+	// Rename has just resolved and used the destination. Query its attributes
+	// without opening the contents. Re-evaluate any unexpected link normally.
+	generation := b.cacheGeneration.Load()
+	info, err := os.Lstat(resolvedDestination)
+	if err == nil && info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+		return b.recordNodeInfo(relPath, parentID, info, generation), nil
+	}
+	return b.refreshNodeInfo(relPath, parentID)
 }
 
 func (b *metadataBackend) handleByID(handleID uint64) (*fileHandle, error) {
@@ -1002,9 +1122,7 @@ func (b *metadataBackend) nodeInfoForPath(relPath string, parentHint uint64) (pr
 	b.stats.negativeMisses.Add(1)
 	if info, ok := b.cachedNodeInfo(relPath); ok {
 		b.stats.attrHits.Add(1)
-		resolved := b.withResolvedParent(info, relPath, parentHint)
-		b.maybeWarmNode(relPath, resolved)
-		return resolved, nil
+		return b.withResolvedParent(info, relPath, parentHint), nil
 	}
 	b.stats.attrMisses.Add(1)
 	info, err := b.refreshNodeInfo(relPath, parentHint)
@@ -1102,11 +1220,11 @@ func (b *metadataBackend) refreshDirSnapshot(nodeID uint64) ([]protocol.DirEntry
 		})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
+	b.mu.Lock()
 	if b.cacheGeneration.Load() == generation {
-		b.mu.Lock()
-		b.dirSnapshots[nodeID] = dirSnapshotEntry{entries: items, expiresAt: b.now().Add(b.cacheTTL)}
-		b.mu.Unlock()
+		b.dirSnapshots[nodeID] = dirSnapshotEntry{entries: items, expiresAt: b.now().Add(b.cacheTTL), shared: true}
 	}
+	b.mu.Unlock()
 	return items, nil
 }
 
@@ -1127,6 +1245,10 @@ func (b *metadataBackend) refreshNodeInfo(relPath string, parentHint uint64) (pr
 		}
 		return protocol.NodeInfo{}, err
 	}
+	return b.recordNodeInfo(relPath, parentHint, info, generation), nil
+}
+
+func (b *metadataBackend) recordNodeInfo(relPath string, parentHint uint64, info os.FileInfo, generation uint64) protocol.NodeInfo {
 	b.clearNegative(relPath)
 	nodeID := b.ensureNode(relPath, parentHint)
 	parentID := parentHint
@@ -1139,11 +1261,21 @@ func (b *metadataBackend) refreshNodeInfo(relPath string, parentHint uint64) (pr
 		}
 		parentID = b.ensureNode(parentPath, 1)
 	}
+	entry := nodeInfoFromStat(nodeID, parentID, info)
+	b.mu.Lock()
+	if b.cacheGeneration.Load() == generation {
+		b.attrCache[relPath] = attrCacheEntry{info: entry, expiresAt: b.now().Add(b.cacheTTL)}
+	}
+	b.mu.Unlock()
+	return entry
+}
+
+func nodeInfoFromStat(nodeID, parentID uint64, info os.FileInfo) protocol.NodeInfo {
 	fileType := protocol.FileTypeFile
 	if info.IsDir() {
 		fileType = protocol.FileTypeDirectory
 	}
-	entry := protocol.NodeInfo{
+	return protocol.NodeInfo{
 		NodeID:       nodeID,
 		ParentNodeID: parentID,
 		Name:         info.Name(),
@@ -1152,12 +1284,6 @@ func (b *metadataBackend) refreshNodeInfo(relPath string, parentHint uint64) (pr
 		Mode:         uint32(info.Mode()),
 		ModTime:      protocol.NowRFC3339(info.ModTime()),
 	}
-	if b.cacheGeneration.Load() == generation {
-		b.mu.Lock()
-		b.attrCache[relPath] = attrCacheEntry{info: entry, expiresAt: b.now().Add(b.cacheTTL)}
-		b.mu.Unlock()
-	}
-	return entry, nil
 }
 
 func (b *metadataBackend) cachedNodeInfo(relPath string) (protocol.NodeInfo, bool) {
@@ -1176,16 +1302,16 @@ func (b *metadataBackend) cachedNodeInfo(relPath string) (protocol.NodeInfo, boo
 }
 
 func (b *metadataBackend) cachedDirSnapshot(nodeID uint64) ([]protocol.DirEntry, bool) {
-	b.mu.RLock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	snapshot, ok := b.dirSnapshots[nodeID]
-	b.mu.RUnlock()
 	if !ok || !b.isFresh(snapshot.expiresAt) {
-		if ok {
-			b.mu.Lock()
-			delete(b.dirSnapshots, nodeID)
-			b.mu.Unlock()
-		}
+		delete(b.dirSnapshots, nodeID)
 		return nil, false
+	}
+	if !snapshot.shared {
+		snapshot.shared = true
+		b.dirSnapshots[nodeID] = snapshot
 	}
 	return snapshot.entries, true
 }
@@ -1235,6 +1361,13 @@ func (b *metadataBackend) withResolvedParent(info protocol.NodeInfo, relPath str
 	return info
 }
 
+// Startup happens before the first handshake. Avoid reading the contents of
+// an entire workspace just because the files have cacheable extensions.
+const (
+	maxRootPrefetchFiles = 32
+	maxSmallFileEntries  = 256 // at most 64 MiB with the 256 KiB file limit
+)
+
 func (b *metadataBackend) prefetchRoot() error {
 	b.stats.rootPrefetches.Add(1)
 	entries, err := b.refreshDirSnapshot(b.RootNodeID())
@@ -1242,12 +1375,17 @@ func (b *metadataBackend) prefetchRoot() error {
 		return err
 	}
 	jobs := []prefetchJob{{priority: prefetchPriorityNormal, kind: prefetchJobDirSnapshot, nodeID: b.RootNodeID(), relPath: ""}}
+	files := 0
 	for _, entry := range entries {
 		if b.profile.IsHotDir(entry.Name) && entry.FileType == protocol.FileTypeDirectory {
 			b.stats.hotDirPrefetches.Add(1)
 			jobs = append(jobs, prefetchJob{priority: prefetchPriorityHigh, kind: prefetchJobDirSnapshot, nodeID: entry.NodeID, relPath: entry.Name})
 		}
+		if files >= maxRootPrefetchFiles || (len(entries) > maxRootPrefetchFiles && !b.profile.IsHotFile(entry.Name)) {
+			continue
+		}
 		if b.profile.IsSmallFileCandidate(entry.Name, protocol.NodeInfo{FileType: entry.FileType, Size: entry.Size, Name: entry.Name}) {
+			files++
 			b.stats.hotFilePrefetches.Add(1)
 			jobs = append(jobs, prefetchJob{priority: prefetchPriorityHigh, kind: prefetchJobSmallFile, nodeID: entry.NodeID, relPath: entry.Name})
 		}
@@ -1262,7 +1400,7 @@ func (b *metadataBackend) maybeWarmNode(relPath string, info protocol.NodeInfo) 
 		b.stats.hotDirPrefetches.Add(1)
 		jobs = append(jobs, prefetchJob{priority: prefetchPriorityHigh, kind: prefetchJobDirSnapshot, nodeID: info.NodeID, relPath: relPath})
 	}
-	if b.profile.IsSmallFileCandidate(relPath, info) {
+	if b.profile.IsHotFile(info.Name) && b.profile.IsSmallFileCandidate(relPath, info) {
 		b.stats.hotFilePrefetches.Add(1)
 		jobs = append(jobs, prefetchJob{priority: prefetchPriorityHigh, kind: prefetchJobSmallFile, nodeID: info.NodeID, relPath: relPath})
 	}
@@ -1307,11 +1445,12 @@ func (b *metadataBackend) runPrefetchJobs(jobs []prefetchJob) {
 	}
 }
 
-func (b *metadataBackend) loadSmallFileCache(relPath string) ([]byte, bool, error) {
+func (b *metadataBackend) loadSmallFileCache(relPath string) (smallFileCacheEntry, bool, error) {
 	generation := b.cacheGeneration.Load()
-	if data, ok := b.cachedSmallFileData(relPath); ok {
-		return data, true, nil
+	if entry, ok := b.cachedSmallFile(relPath); ok {
+		return entry, true, nil
 	}
+	var empty smallFileCacheEntry
 	info, ok := b.cachedNodeInfo(relPath)
 	if !ok {
 		parentPath := filepath.Dir(relPath)
@@ -1322,42 +1461,62 @@ func (b *metadataBackend) loadSmallFileCache(relPath string) ([]byte, bool, erro
 		var err error
 		info, err = b.refreshNodeInfo(relPath, parentID)
 		if err != nil {
-			return nil, false, err
+			return empty, false, err
 		}
 	}
 	if !b.profile.IsSmallFileCandidate(relPath, info) {
-		return nil, false, nil
+		return empty, false, nil
 	}
 	abs, err := b.secureAbsPath(relPath, false)
 	if err != nil {
-		return nil, false, err
+		return empty, false, err
 	}
-	data, err := os.ReadFile(abs)
+	f, err := openFileShared(abs, os.O_RDONLY, 0)
 	if err != nil {
-		return nil, false, err
+		return empty, false, err
 	}
-	if b.cacheGeneration.Load() == generation {
-		b.mu.Lock()
-		b.smallFileCache[relPath] = smallFileCacheEntry{data: append([]byte(nil), data...), expiresAt: b.now().Add(b.cacheTTL)}
-		b.mu.Unlock()
-	}
-	b.stats.smallFilePrefetches.Add(1)
-	return append([]byte(nil), data...), true, nil
+	defer f.Close()
+	return b.cacheOpenFile(relPath, f, generation)
 }
 
-func (b *metadataBackend) cachedSmallFileData(relPath string) ([]byte, bool) {
+func (b *metadataBackend) cacheOpenFile(relPath string, f *os.File, generation uint64) (smallFileCacheEntry, bool, error) {
+	var empty smallFileCacheEntry
+	identity, err := f.Stat()
+	if err != nil || !identity.Mode().IsRegular() || identity.Size() > b.profile.SmallFileThreshold {
+		return empty, false, err
+	}
+	data := make([]byte, identity.Size())
+	if _, err := f.ReadAt(data, 0); err != nil {
+		return empty, false, err
+	}
+	entry := smallFileCacheEntry{identity: identity, data: data, expiresAt: b.now().Add(b.cacheTTL)}
+	b.mu.Lock()
+	if b.cacheGeneration.Load() == generation {
+		if _, exists := b.smallFileCache[relPath]; !exists && len(b.smallFileCache) >= maxSmallFileEntries {
+			// Prefer an expired entry and keep work bounded even under churn.
+			victim := ""
+			now := b.now()
+			for path, cached := range b.smallFileCache {
+				victim = path
+				if !cached.expiresAt.After(now) {
+					break
+				}
+			}
+			delete(b.smallFileCache, victim)
+		}
+		b.smallFileCache[relPath] = entry
+	}
+	b.mu.Unlock()
+	b.stats.smallFilePrefetches.Add(1)
+	return entry, true, nil
+}
+
+// Cache entries are immutable. Only copy the requested range at the API boundary.
+func (b *metadataBackend) cachedSmallFile(relPath string) (smallFileCacheEntry, bool) {
 	b.mu.RLock()
 	entry, ok := b.smallFileCache[relPath]
 	b.mu.RUnlock()
-	if !ok || !b.isFresh(entry.expiresAt) {
-		if ok {
-			b.mu.Lock()
-			delete(b.smallFileCache, relPath)
-			b.mu.Unlock()
-		}
-		return nil, false
-	}
-	return append([]byte(nil), entry.data...), true
+	return entry, ok && b.isFresh(entry.expiresAt)
 }
 
 func (b *metadataBackend) ensureNode(relPath string, parentHint uint64) uint64 {
@@ -1390,12 +1549,57 @@ func (b *metadataBackend) ensureNode(relPath string, parentHint uint64) uint64 {
 	return id
 }
 
-func (b *metadataBackend) movePathMapping(srcRel, dstRel string, dstParentID uint64) {
-	b.cacheGeneration.Add(1)
+func (b *metadataBackend) movePathMapping(srcRel, dstRel string, dstParentID uint64, isDir bool) {
+	if srcRel == dstRel {
+		return
+	}
 	b.mu.Lock()
+	b.cacheGeneration.Add(1)
 	srcPrefix := srcRel + string(filepath.Separator)
 	dstPrefix := dstRel + string(filepath.Separator)
+	if isDir {
+		b.moveSubtreeLocked(srcRel, dstRel, srcPrefix, dstPrefix, dstParentID)
+	} else {
+		// An ordinary file cannot have descendants. Its two keys suffice.
+		if replaced, ok := b.nodesByPath[dstRel]; ok {
+			delete(b.nodesByID, replaced)
+			delete(b.nodesByPath, dstRel)
+		}
+		if id, ok := b.nodesByPath[srcRel]; ok {
+			delete(b.nodesByPath, srcRel)
+			b.nodesByPath[dstRel] = id
+			b.nodesByID[id] = nodeRecord{id: id, parentID: dstParentID, relPath: dstRel}
+		}
+		for _, path := range []string{srcRel, dstRel} {
+			delete(b.attrCache, path)
+			delete(b.negativeCache, path)
+			delete(b.smallFileCache, path)
+		}
+	}
+	handles := make([]*fileHandle, 0, len(b.handles))
+	for _, h := range b.handles {
+		handles = append(handles, h)
+	}
+	b.mu.Unlock()
+	for _, h := range handles {
+		h.mu.Lock()
+		if h.pathDetached {
+			h.mu.Unlock()
+			continue
+		}
+		if h.relPath == srcRel || (isDir && strings.HasPrefix(h.relPath, srcPrefix)) {
+			h.relPath = dstRel + strings.TrimPrefix(h.relPath, srcRel)
+			if h.relPath == dstRel {
+				h.parentID = dstParentID
+			}
+		} else if h.relPath == dstRel || (isDir && strings.HasPrefix(h.relPath, dstPrefix)) {
+			h.pathDetached = true
+		}
+		h.mu.Unlock()
+	}
+}
 
+func (b *metadataBackend) moveSubtreeLocked(srcRel, dstRel, srcPrefix, dstPrefix string, dstParentID uint64) {
 	for path, id := range b.nodesByPath {
 		if path == dstRel || strings.HasPrefix(path, dstPrefix) {
 			delete(b.nodesByPath, path)
@@ -1436,25 +1640,6 @@ func (b *metadataBackend) movePathMapping(srcRel, dstRel string, dstParentID uin
 			delete(b.smallFileCache, path)
 		}
 	}
-	handles := make([]*fileHandle, 0, len(b.handles))
-	for _, h := range b.handles {
-		handles = append(handles, h)
-	}
-	b.mu.Unlock()
-	for _, h := range handles {
-		h.mu.Lock()
-		if (h.relPath == dstRel || strings.HasPrefix(h.relPath, dstPrefix)) &&
-			h.relPath != srcRel && !strings.HasPrefix(h.relPath, srcPrefix) {
-			h.pathDetached = true
-		}
-		if h.relPath == srcRel || strings.HasPrefix(h.relPath, srcPrefix) {
-			h.relPath = dstRel + strings.TrimPrefix(h.relPath, srcRel)
-			if h.relPath == dstRel {
-				h.parentID = dstParentID
-			}
-		}
-		h.mu.Unlock()
-	}
 }
 
 func (b *metadataBackend) removePathMapping(relPath string) {
@@ -1481,29 +1666,42 @@ func dirEntryFromNodeInfo(info protocol.NodeInfo) protocol.DirEntry {
 	}
 }
 
+// Clone once after publishing a snapshot. A burst of edits before the next
+// directory read can then reuse the private backing array under b.mu.
+func (snapshot *dirSnapshotEntry) prepareWrite(extra int) {
+	if snapshot.shared {
+		entries := make([]protocol.DirEntry, len(snapshot.entries), len(snapshot.entries)+extra)
+		copy(entries, snapshot.entries)
+		snapshot.entries = entries
+		snapshot.shared = false
+	}
+}
+
 func (b *metadataBackend) upsertCachedDirSnapshot(parentID uint64, info protocol.NodeInfo) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.upsertCachedDirSnapshotLocked(parentID, info)
+}
+
+func (b *metadataBackend) upsertCachedDirSnapshotLocked(parentID uint64, info protocol.NodeInfo) {
 	started := time.Now()
 	defer func() { b.diag.dirPatch.observe(time.Since(started)) }()
 	if parentID == 0 {
 		return
 	}
 	entry := dirEntryFromNodeInfo(info)
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	snapshot, ok := b.dirSnapshots[parentID]
 	if !ok || !b.isFresh(snapshot.expiresAt) {
 		return
 	}
-	entries := append([]protocol.DirEntry(nil), snapshot.entries...)
-	idx := sort.Search(len(entries), func(i int) bool { return entries[i].Name >= entry.Name })
-	if idx < len(entries) && entries[idx].Name == entry.Name {
-		entries[idx] = entry
+	idx := sort.Search(len(snapshot.entries), func(i int) bool { return snapshot.entries[i].Name >= entry.Name })
+	if idx < len(snapshot.entries) && snapshot.entries[idx].Name == entry.Name {
+		snapshot.prepareWrite(0)
+		snapshot.entries[idx] = entry
 	} else {
-		entries = append(entries, protocol.DirEntry{})
-		copy(entries[idx+1:], entries[idx:])
-		entries[idx] = entry
+		snapshot.prepareWrite(1)
+		snapshot.entries = slices.Insert(snapshot.entries, idx, entry)
 	}
-	snapshot.entries = entries
 	snapshot.expiresAt = b.now().Add(b.cacheTTL)
 	b.dirSnapshots[parentID] = snapshot
 }
@@ -1524,9 +1722,8 @@ func (b *metadataBackend) removeCachedDirSnapshotEntry(parentID uint64, name str
 	if idx >= len(snapshot.entries) || snapshot.entries[idx].Name != name {
 		return
 	}
-	entries := append([]protocol.DirEntry(nil), snapshot.entries[:idx]...)
-	entries = append(entries, snapshot.entries[idx+1:]...)
-	snapshot.entries = entries
+	snapshot.prepareWrite(0)
+	snapshot.entries = slices.Delete(snapshot.entries, idx, idx+1)
 	snapshot.expiresAt = b.now().Add(b.cacheTTL)
 	b.dirSnapshots[parentID] = snapshot
 }
@@ -1552,6 +1749,7 @@ func (b *metadataBackend) invalidateDirSnapshot(nodeID uint64) {
 func (b *metadataBackend) invalidateEntry(relPath string) {
 	relPath = strings.TrimPrefix(relPath, string(filepath.Separator))
 	b.mu.Lock()
+	b.cacheGeneration.Add(1)
 	delete(b.attrCache, relPath)
 	delete(b.negativeCache, relPath)
 	delete(b.smallFileCache, relPath)
@@ -1705,6 +1903,7 @@ type HandleSnapshot struct {
 	ParentNodeID  uint64
 	RelPath       string
 	Name          string
+	PathDetached  bool
 	DeleteOnClose bool
 	Size          int64
 }
@@ -1727,6 +1926,7 @@ func (b *metadataBackend) HandleSnapshotForSession(sessionID, handleID uint64) (
 		NodeID:        h.nodeID,
 		ParentNodeID:  h.parentID,
 		RelPath:       h.relPath,
+		PathDetached:  h.pathDetached,
 		Name:          filepath.Base(h.relPath),
 		DeleteOnClose: h.deleteOnClose,
 		Size:          h.size,
@@ -1754,12 +1954,8 @@ func (b *metadataBackend) SnapshotSubtree(nodeID uint64, recursive bool) ([]prot
 	if rootInfo.FileType != protocol.FileTypeDirectory {
 		return entries, nil
 	}
-	baseAbs, err := b.secureAbsPath(rec.relPath, false)
-	if err != nil {
-		return nil, err
-	}
-	var walk func(currentRel string, currentNodeID uint64) error
-	walk = func(currentRel string, currentNodeID uint64) error {
+	var walk func(currentRel, prefix string, currentNodeID uint64) error
+	walk = func(currentRel, prefix string, currentNodeID uint64) error {
 		currentAbs, err := b.secureAbsPath(currentRel, false)
 		if err != nil {
 			return err
@@ -1769,33 +1965,35 @@ func (b *metadataBackend) SnapshotSubtree(nodeID uint64, recursive bool) ([]prot
 			return err
 		}
 		for _, dirEntry := range dirEntries {
+			if dirEntry.Type()&os.ModeSymlink != 0 || dirEntry.IsDir() && b.profile.IsIgnoredDir(dirEntry.Name()) {
+				continue
+			}
 			if len(entries) >= maxSnapshotEntries {
 				return fmt.Errorf("snapshot exceeds %d entries", maxSnapshotEntries)
 			}
-			childRel := strings.TrimPrefix(filepath.Join(currentRel, dirEntry.Name()), string(filepath.Separator))
-			childInfo, err := b.nodeInfoForPath(childRel, currentNodeID)
+			info, err := dirEntry.Info()
+			if os.IsNotExist(err) {
+				continue // a concurrent removal is replayed from the journal
+			}
 			if err != nil {
 				return err
 			}
-			childAbs, err := b.secureAbsPath(childRel, false)
-			if err != nil {
-				return err
+			if info.Mode()&os.ModeSymlink != 0 {
+				continue
 			}
-			relToRoot, err := filepath.Rel(baseAbs, childAbs)
-			if err != nil {
-				return err
-			}
-			relToRoot = filepath.ToSlash(relToRoot)
+			childRel := filepath.Join(currentRel, dirEntry.Name())
+			childInfo := nodeInfoFromStat(b.ensureNode(childRel, currentNodeID), currentNodeID, info)
+			relToRoot := prefix + dirEntry.Name()
 			entries = append(entries, protocol.SnapshotEntry{RelativePath: relToRoot, Entry: childInfo})
 			if recursive && dirEntry.IsDir() {
-				if err := walk(childRel, childInfo.NodeID); err != nil {
+				if err := walk(childRel, relToRoot+"/", childInfo.NodeID); err != nil && !os.IsNotExist(err) {
 					return err
 				}
 			}
 		}
 		return nil
 	}
-	if err := walk(rec.relPath, nodeID); err != nil {
+	if err := walk(rec.relPath, "", nodeID); err != nil {
 		return nil, err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].RelativePath < entries[j].RelativePath })
@@ -1819,6 +2017,9 @@ func (b *metadataBackend) RecoverFileHandleForSession(sessionID, previousHandleI
 		if recovered && recoveredHandle != nil && recoveredHandle.ownerSessionID == sessionID {
 			recoveredHandle.mu.Lock()
 			defer recoveredHandle.mu.Unlock()
+			if recoveredHandle.nodeID != nodeID || recoveredHandle.writable != writable {
+				return 0, 0, errInvalidHandle
+			}
 			if !recoveredHandle.closed {
 				if deleteOnClose {
 					recoveredHandle.deleteOnClose = true
@@ -1828,8 +2029,27 @@ func (b *metadataBackend) RecoverFileHandleForSession(sessionID, previousHandleI
 		}
 	}
 	if previousHandleID != 0 {
-		if err := b.CloseHandleForSession(sessionID, previousHandleID); err != nil &&
-			!errors.Is(err, errInvalidHandle) && !errors.Is(err, errAccessDenied) {
+		// Re-key a live OS handle. Closing and reopening by name here would
+		// fire delete-on-close or switch to a file that replaced the original.
+		h, err := b.handleForSession(sessionID, previousHandleID)
+		if err == nil {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if h.closed || b.handles[previousHandleID] != h || h.nodeID != nodeID || h.writable != writable {
+				return 0, 0, errInvalidHandle
+			}
+			delete(b.handles, previousHandleID)
+			delete(b.recoveredHandles, recoveredHandleKey{sessionID, h.recoveredFrom})
+			h.id = b.nextHandleID.Add(1)
+			h.recoveredFrom = previousHandleID
+			h.deleteOnClose = h.deleteOnClose || deleteOnClose
+			b.handles[h.id] = h
+			b.recoveredHandles[key] = h.id
+			return h.id, h.size, nil
+		}
+		if !errors.Is(err, errInvalidHandle) {
 			return 0, 0, err
 		}
 	}
@@ -1845,6 +2065,12 @@ func (b *metadataBackend) RecoverFileHandleForSession(sessionID, previousHandleI
 	}
 	if previousHandleID != 0 {
 		b.mu.Lock()
+		h := b.handles[handleID]
+		if h == nil {
+			b.mu.Unlock()
+			return 0, 0, errInvalidHandle
+		}
+		h.recoveredFrom = previousHandleID
 		b.recoveredHandles[key] = handleID
 		b.mu.Unlock()
 	}
@@ -1859,13 +2085,5 @@ func (b *metadataBackend) RevalidateNode(nodeID uint64) (protocol.RevalidateEntr
 		}
 		return protocol.RevalidateEntry{}, err
 	}
-	entry, err := b.nodeInfoForPath(rec.relPath, rec.parentID)
-	if err != nil {
-		if os.IsNotExist(err) {
-			b.removePathMapping(rec.relPath)
-			return protocol.RevalidateEntry{NodeID: nodeID, Exists: false}, nil
-		}
-		return protocol.RevalidateEntry{}, err
-	}
-	return protocol.RevalidateEntry{NodeID: nodeID, Exists: true, Entry: entry}, nil
+	return b.revalidateRecord(rec, nil, b.cacheGeneration.Load())
 }

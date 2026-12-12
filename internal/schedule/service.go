@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
 const (
-	stateOnline = "online"
+	stateOnline    = "online"
+	attachTimeout  = 30 * time.Second
+	controlTimeout = 5 * time.Second
 
 	opRegister  = "register"
 	opAttach    = "attach"
@@ -31,6 +34,7 @@ type Service struct {
 	adverts    map[string]advertised
 	seen       map[string]workspaceInfo
 	sessions   map[string]*attachSession
+	recent     []string
 	peerBytes  atomic.Int64
 	relayBytes atomic.Int64
 
@@ -52,6 +56,7 @@ type controlConn struct {
 func (c *controlConn) write(msg message) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(controlTimeout))
 	return writeMsg(c.conn, msg)
 }
 
@@ -71,6 +76,8 @@ type attachSession struct {
 	used        bool
 	paired      bool
 	closed      bool
+	retired     bool
+	expiry      *time.Timer
 	client      *relaySide
 	workspace   *relaySide
 }
@@ -140,6 +147,7 @@ func (s *Service) Serve(ln net.Listener) error {
 }
 
 func (s *Service) handle(conn net.Conn) {
+	_ = conn.SetDeadline(time.Now().Add(controlTimeout))
 	reader := bufio.NewReader(conn)
 	msg, err := readMsg(reader)
 	if err != nil {
@@ -166,7 +174,9 @@ func (s *Service) handle(conn net.Conn) {
 }
 
 func (s *Service) register(conn net.Conn, msg message) {
+	s.mu.Lock()
 	if err := s.registry.Register(msg.WorkspaceID, msg.Credential); err != nil {
+		s.mu.Unlock()
 		s.note(Event{Kind: "reject", WorkspaceID: msg.WorkspaceID, Detail: err.Error()})
 		_ = writeMsg(conn, message{Op: opRegister, OK: false, Error: err.Error()})
 		_ = conn.Close()
@@ -174,7 +184,6 @@ func (s *Service) register(conn net.Conn, msg message) {
 	}
 	now := time.Now()
 	ctrl := &controlConn{conn: conn, stop: make(chan struct{})}
-	s.mu.Lock()
 	if old := s.controls[msg.WorkspaceID]; old != nil {
 		close(old.stop)
 		_ = old.conn.Close()
@@ -193,6 +202,17 @@ func (s *Service) register(conn net.Conn, msg message) {
 	notify := s.onRegister
 	s.mu.Unlock()
 
+	defer func() {
+		s.mu.Lock()
+		if s.controls[msg.WorkspaceID] == ctrl {
+			delete(s.controls, msg.WorkspaceID)
+			delete(s.adverts, msg.WorkspaceID)
+			s.registry.offline(msg.WorkspaceID)
+			close(ctrl.stop)
+		}
+		s.mu.Unlock()
+		_ = conn.Close()
+	}()
 	response := message{Op: opRegister, OK: true, WorkspaceID: msg.WorkspaceID, State: stateOnline}
 	if err := ctrl.write(response); err != nil {
 		_ = conn.Close()
@@ -202,10 +222,15 @@ func (s *Service) register(conn net.Conn, msg message) {
 		notify(msg.WorkspaceID, stateOnline)
 	}
 	s.note(Event{Kind: "register", WorkspaceID: msg.WorkspaceID, At: now})
+	_ = conn.SetReadDeadline(time.Time{})
 	go s.keepalive(ctrl)
+	// The registration channel is one-way. EOF means the workspace left.
+	var buf [1]byte
+	_, _ = conn.Read(buf[:])
 }
 
 func (s *Service) keepalive(ctrl *controlConn) {
+	defer ctrl.conn.Close()
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -218,6 +243,32 @@ func (s *Service) keepalive(ctrl *controlConn) {
 			}
 		}
 	}
+}
+
+// Only two local control connections establish that loopback addresses refer
+// to the same host. Remote clients must use a routable candidate or the relay.
+func localControl(conn net.Conn) bool {
+	addr, ok := conn.RemoteAddr().(*net.TCPAddr)
+	return ok && addr.IP.IsLoopback()
+}
+
+func peerCandidates(addresses []string, allowLoopback bool) []string {
+	if allowLoopback {
+		return append([]string(nil), addresses...)
+	}
+	var candidates []string
+	for _, addr := range addresses {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil || host == "" || strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+			continue
+		}
+		ip := net.ParseIP(host)
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			continue
+		}
+		candidates = append(candidates, addr)
+	}
+	return candidates
 }
 
 func (s *Service) attach(conn net.Conn, msg message) {
@@ -233,18 +284,22 @@ func (s *Service) attach(conn net.Conn, msg message) {
 	}
 	session := &attachSession{workspaceID: msg.WorkspaceID, opened: time.Now()}
 	s.mu.Lock()
+	session.expiry = time.AfterFunc(attachTimeout, func() { s.retire(ticket, session) })
 	s.sessions[ticket] = session
 	advert := s.adverts[msg.WorkspaceID]
+	workspace := s.controls[msg.WorkspaceID]
 	s.mu.Unlock()
+	allowLoopback := workspace != nil && localControl(workspace.conn) && localControl(conn)
 
 	// Tell the workspace before the client so both punch windows overlap.
 	if err := s.writeControl(msg.WorkspaceID, message{
 		Op:          opPeer,
 		Ticket:      ticket,
 		WorkspaceID: msg.WorkspaceID,
-		TCP:         append([]string(nil), msg.TCP...),
-		UDP:         append([]string(nil), msg.UDP...),
+		TCP:         peerCandidates(msg.TCP, allowLoopback),
+		UDP:         peerCandidates(msg.UDP, allowLoopback),
 	}); err != nil {
+		s.retire(ticket, session)
 		_ = writeMsg(conn, message{Op: opAttach, OK: false, Error: err.Error()})
 		return
 	}
@@ -254,8 +309,8 @@ func (s *Service) attach(conn net.Conn, msg message) {
 		WorkspaceID: msg.WorkspaceID,
 		State:       stateOnline,
 		Ticket:      ticket,
-		TCP:         append([]string(nil), advert.tcp...),
-		UDP:         append([]string(nil), advert.udp...),
+		TCP:         peerCandidates(advert.tcp, allowLoopback),
+		UDP:         peerCandidates(advert.udp, allowLoopback),
 	})
 	s.note(Event{Kind: "attach", WorkspaceID: msg.WorkspaceID, Ticket: ticket})
 }
@@ -289,6 +344,9 @@ func (s *Service) decide(conn net.Conn, msg message) {
 	forward := message{Op: opDecide, OK: true, Ticket: msg.Ticket, Path: msg.Path, Via: msg.Via, Addr: msg.Addr}
 	session.mu.Unlock()
 
+	if msg.Path == "peer" {
+		defer s.retire(msg.Ticket, session)
+	}
 	if err := s.writeControl(workspaceID, forward); err != nil {
 		_ = writeMsg(conn, message{Op: opDecide, OK: false, Error: err.Error()})
 		return
@@ -339,7 +397,6 @@ func (s *Service) redeem(conn net.Conn, reader *bufio.Reader, msg message) bool 
 		_ = writeMsg(conn, message{Op: opRedeem, OK: false, Error: errTicketUsed.Error()})
 		return false
 	}
-	session.paired = true
 	session.used = true
 	client := session.client
 	workspace := session.workspace
@@ -347,6 +404,10 @@ func (s *Service) redeem(conn net.Conn, reader *bufio.Reader, msg message) bool 
 	if err := writeMsg(conn, message{Op: opRedeem, OK: true, Ticket: msg.Ticket, Path: "relay"}); err != nil {
 		return false
 	}
+	session.paired = true
+	session.expiry.Stop()
+	_ = client.conn.SetDeadline(time.Time{})
+	_ = workspace.conn.SetDeadline(time.Time{})
 	s.note(Event{Kind: "splice", WorkspaceID: workspaceID, Ticket: msg.Ticket, Path: "relay"})
 	go func() {
 		splice(
@@ -357,9 +418,40 @@ func (s *Service) redeem(conn net.Conn, reader *bufio.Reader, msg message) bool 
 		session.mu.Lock()
 		session.closed = true
 		session.mu.Unlock()
+		s.retire(msg.Ticket, session)
 		s.note(Event{Kind: "end", WorkspaceID: workspaceID, Ticket: msg.Ticket, Path: "relay"})
 	}()
 	return true
+}
+
+// Keep a bounded history for Snapshot, without retaining sockets or buffered
+// readers. The timeout also reclaims a relay waiting for a missing peer.
+func (s *Service) retire(ticket string, session *attachSession) {
+	session.mu.Lock()
+	if session.retired || (session.paired && !session.closed) {
+		session.mu.Unlock()
+		return
+	}
+	session.retired, session.decided, session.used = true, true, true
+	session.closed = session.path != "peer"
+	session.expiry.Stop()
+	session.expiry = nil
+	client, workspace := session.client, session.workspace
+	session.client, session.workspace = nil, nil
+	session.mu.Unlock()
+	for _, side := range []*relaySide{client, workspace} {
+		if side != nil {
+			_ = side.conn.Close()
+		}
+	}
+	_ = s.registry.Consume(ticket)
+	s.mu.Lock()
+	s.recent = append(s.recent, ticket)
+	if len(s.recent) > eventLimit {
+		delete(s.sessions, s.recent[0])
+		s.recent = s.recent[1:]
+	}
+	s.mu.Unlock()
 }
 
 func (s *Service) session(ticket string) *attachSession {

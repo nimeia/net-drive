@@ -2,6 +2,7 @@ package schedule
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net"
 	"sync"
@@ -19,6 +20,15 @@ func (p prefixConn) Read(b []byte) (int, error) {
 		return p.reader.Read(b)
 	}
 	return p.Conn.Read(b)
+}
+
+func spliceContext(ctx context.Context, left, right io.ReadWriteCloser, add func(int)) {
+	stop := context.AfterFunc(ctx, func() {
+		_ = left.Close()
+		_ = right.Close()
+	})
+	defer stop()
+	splice(left, right, add)
 }
 
 func splice(left, right io.ReadWriteCloser, add func(int)) {

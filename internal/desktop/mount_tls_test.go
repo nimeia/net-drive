@@ -36,12 +36,11 @@ func TestScheduledMountKeepsTLSServerName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Listen() error = %v", err)
 	}
-	t.Cleanup(func() { _ = serverLn.Close() })
 	srv := server.New(serverLn.Addr().String())
 	srv.RootPath = t.TempDir()
 	srv.AuthToken = mountToken
 	srv.DisableWatch = true
-	go func() { _ = srv.Serve(tls.NewListener(serverLn, serverTLS)) }()
+	serveMountTestWorkspace(t, srv, tls.NewListener(serverLn, serverTLS))
 
 	schedLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

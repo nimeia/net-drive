@@ -1,6 +1,7 @@
 package server
 
 import (
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -19,9 +20,11 @@ type negativeCacheEntry struct {
 type dirSnapshotEntry struct {
 	entries   []protocol.DirEntry
 	expiresAt time.Time
+	shared    bool // entries have been exposed to a reader and must stay immutable
 }
 
 type smallFileCacheEntry struct {
+	identity  os.FileInfo
 	data      []byte
 	expiresAt time.Time
 }
@@ -44,6 +47,9 @@ type MetadataCacheStats struct {
 }
 
 type MetadataDiagnosticsSnapshot struct {
+	OpenPath       DurationSnapshot `json:"open_path"`
+	OpenSyscall    DurationSnapshot `json:"open_syscall"`
+	OpenStat       DurationSnapshot `json:"open_stat"`
 	DirRefresh     DurationSnapshot `json:"dir_refresh"`
 	DirPatch       DurationSnapshot `json:"dir_patch"`
 	CachePrune     DurationSnapshot `json:"cache_prune"`
@@ -74,6 +80,9 @@ type metadataCacheStats struct {
 }
 
 type metadataDiagnostics struct {
+	openPath       durationCounters
+	openSyscall    durationCounters
+	openStat       durationCounters
 	dirRefresh     durationCounters
 	dirPatch       durationCounters
 	cachePrune     durationCounters
@@ -107,6 +116,9 @@ func (s *metadataCacheStats) snapshot() MetadataCacheStats {
 
 func (d *metadataDiagnostics) snapshot() MetadataDiagnosticsSnapshot {
 	return MetadataDiagnosticsSnapshot{
+		OpenPath:       d.openPath.snapshot(),
+		OpenSyscall:    d.openSyscall.snapshot(),
+		OpenStat:       d.openStat.snapshot(),
 		DirRefresh:     d.dirRefresh.snapshot(),
 		DirPatch:       d.dirPatch.snapshot(),
 		CachePrune:     d.cachePrune.snapshot(),

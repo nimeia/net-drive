@@ -22,8 +22,7 @@ func newConnectedClient(t *testing.T, root string, retention int) *client.Client
 	srv.AuthToken = testAuthToken
 	srv.RootPath = root
 	srv.JournalRetention = retention
-	go func() { _ = srv.Serve(ln) }()
-	t.Cleanup(func() { _ = ln.Close() })
+	serveTestWorkspace(t, srv, ln)
 
 	cli := client.New(ln.Addr().String())
 	if err := cli.Connect(); err != nil {

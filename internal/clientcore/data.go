@@ -1,6 +1,11 @@
 package clientcore
 
-import "developer-mount/internal/protocol"
+import (
+	"errors"
+	"fmt"
+
+	"developer-mount/internal/protocol"
+)
 
 func (c *Client) OpenRead(nodeID uint64) (protocol.OpenResp, error) {
 	return c.open(nodeID, false, false)
@@ -57,6 +62,29 @@ func (c *Client) Flush(handleID uint64) (protocol.FlushResp, error) {
 	}
 	c.markHandleFlush(handleID)
 	return resp, nil
+}
+
+// FlushWritableHandles is called after filesystem callbacks and recovery stop.
+func (c *Client) FlushWritableHandles() error {
+	c.stateMu.RLock()
+	var ids []uint64
+	for id, handle := range c.state.TrackedHandles {
+		if handle.Writable {
+			ids = append(ids, id)
+		}
+	}
+	c.stateMu.RUnlock()
+
+	var failures []error
+	for _, id := range ids {
+		if _, err := c.Flush(id); err != nil {
+			failures = append(failures, fmt.Errorf("flush handle %d: %w", id, err))
+			if errors.Is(err, ErrNotConnected) {
+				break
+			}
+		}
+	}
+	return errors.Join(failures...)
 }
 
 func (c *Client) Truncate(handleID uint64, size int64) (protocol.TruncateResp, error) {

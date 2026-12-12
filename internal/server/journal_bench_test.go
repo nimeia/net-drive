@@ -34,3 +34,19 @@ func BenchmarkJournalPoll(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkJournalAppendFull(b *testing.B) {
+	for _, size := range []int{256, 4096} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			j := newJournalBroker(nil, time.Now, size)
+			event := protocol.WatchEvent{EventType: protocol.EventCreate, Path: "file.txt"}
+			for range size {
+				j.Append(event)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				j.Append(event)
+			}
+		})
+	}
+}

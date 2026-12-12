@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -32,6 +34,42 @@ var (
 // an existing different-case name without a directory listing.
 func createNeedsCaseProbe(overwrite bool) bool {
 	return overwrite
+}
+
+// Resolve the exact on-disk spelling via the filesystem index only when the
+// directory is known to enforce case-insensitive names. Else enumerate it so
+// ambiguous matches on case-sensitive volumes are still rejected.
+func indexedChildNames(dir *os.File, requested []string) ([]string, bool) {
+	var flags [4]byte
+	if err := windows.GetFileInformationByHandleEx(windows.Handle(dir.Fd()), windows.FileCaseSensitiveInfo, &flags[0], 4); err != nil ||
+		binary.LittleEndian.Uint32(flags[:])&windows.FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0 {
+		return nil, false
+	}
+	names := make([]string, 0, len(requested))
+	for _, name := range requested {
+		if !filepath.IsLocal(name) || strings.ContainsAny(name, "*?\"<>:") {
+			return nil, false
+		}
+		path, err := windows.UTF16PtrFromString(filepath.Join(dir.Name(), name))
+		if err != nil {
+			return nil, false
+		}
+		var data windows.Win32finddata
+		handle, err := windows.FindFirstFile(path, &data)
+		if err == windows.ERROR_FILE_NOT_FOUND {
+			continue
+		}
+		if err != nil {
+			return nil, false
+		}
+		_ = windows.FindClose(handle)
+		actual := windows.UTF16ToString(data.FileName[:])
+		if !strings.EqualFold(actual, name) {
+			return nil, false
+		}
+		names = append(names, actual)
+	}
+	return names, true
 }
 
 func openFileShared(path string, flag int, perm os.FileMode) (*os.File, error) {
@@ -80,6 +118,30 @@ func openFileShared(path string, flag int, perm os.FileMode) (*os.File, error) {
 	return file, nil
 }
 
+// Bind both the identity check and the deletion to the same handle. A new
+// file can take over path at any time, including after the check.
+func removeSameFile(path string, identity os.FileInfo) (bool, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	handle, err := windows.CreateFile(name, windows.DELETE|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return false, err
+	}
+	file := os.NewFile(uintptr(handle), path)
+	defer file.Close()
+	current, err := file.Stat()
+	if err != nil || !os.SameFile(identity, current) {
+		return false, err
+	}
+	disposition := byte(1)
+	err = windows.SetFileInformationByHandle(handle, windows.FileDispositionInfo, &disposition, 1)
+	return err == nil, err
+}
+
 func renamePathOS(src, dst string, replace bool) error {
 	if src != dst && strings.EqualFold(filepath.Clean(src), filepath.Clean(dst)) {
 		tempPath, err := unusedCaseRenamePath(filepath.Dir(src))
@@ -126,15 +188,15 @@ func renamePathByHandle(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	targetName = targetName[:len(targetName)-1]
-
+	// SetFileInformationByHandle needs a terminated UTF-16 path in the
+	// buffer. FileNameLength counts bytes excluding that terminator.
 	pointerSize := int(unsafe.Sizeof(uintptr(0)))
 	rootOffset := (4 + pointerSize - 1) &^ (pointerSize - 1)
 	nameLengthOffset := rootOffset + pointerSize
 	nameOffset := nameLengthOffset + 4
 	info := make([]byte, nameOffset+len(targetName)*2)
 	binary.LittleEndian.PutUint32(info[0:4], fileRenameReplace|fileRenamePOSIXSemantics)
-	binary.LittleEndian.PutUint32(info[nameLengthOffset:nameOffset], uint32(len(targetName)*2))
+	binary.LittleEndian.PutUint32(info[nameLengthOffset:nameOffset], uint32((len(targetName)-1)*2))
 	for i, value := range targetName {
 		binary.LittleEndian.PutUint16(info[nameOffset+i*2:], value)
 	}

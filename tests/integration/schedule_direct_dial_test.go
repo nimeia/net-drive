@@ -8,7 +8,7 @@ import (
 	"developer-mount/internal/server"
 )
 
-func serveTestWorkspace(t *testing.T, srv *server.Server, ln net.Listener) {
+func serveTestWorkspace(t testing.TB, srv *server.Server, ln net.Listener) {
 	t.Helper()
 	// Serve owns a workspace directory handle. Wait for its workers before
 	// testing removes the workspace, including when the listener uses TLS.

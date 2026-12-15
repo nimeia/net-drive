@@ -2,7 +2,6 @@ package clientcore
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"slices"
 	"time"
@@ -30,7 +29,7 @@ func (c *Client) request(channel protocol.Channel, opcode protocol.Opcode, reqPa
 	if c.binaryData && channel == protocol.ChannelData && (opcode == protocol.OpcodeReadReq || opcode == protocol.OpcodeWriteReq) {
 		header.Flags |= protocol.FlagBinary
 	}
-	frame, err := transport.EncodeFrame(header, reqPayload)
+	frame, err := transport.PrepareFrame(header, reqPayload)
 	if err != nil {
 		return err
 	}
@@ -57,7 +56,7 @@ func (c *Client) request(channel protocol.Channel, opcode protocol.Opcode, reqPa
 		return fmt.Errorf("set request deadline: %w", err)
 	}
 
-	if err := writeFull(c.Conn, frame); err != nil {
+	if err := frame.Send(c.Conn); err != nil {
 		return err
 	}
 	respHeader, payload, err := transport.DecodeFrame(c.Conn)
@@ -108,20 +107,6 @@ func (c *Client) request(channel protocol.Channel, opcode protocol.Opcode, reqPa
 	}
 	validReply = err == nil
 	return err
-}
-
-func writeFull(w io.Writer, data []byte) error {
-	for len(data) > 0 {
-		n, err := w.Write(data)
-		if err != nil {
-			return err
-		}
-		if n <= 0 {
-			return io.ErrShortWrite
-		}
-		data = data[n:]
-	}
-	return nil
 }
 
 func requestDecode[T any](c *Client, channel protocol.Channel, opcode protocol.Opcode, reqPayload any) (T, error) {

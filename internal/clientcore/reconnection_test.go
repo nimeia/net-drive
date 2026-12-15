@@ -12,6 +12,37 @@ import (
 	"developer-mount/internal/transport"
 )
 
+type interruptedWriteConn struct {
+	net.Conn
+	writes int
+}
+
+func (c *interruptedWriteConn) Write(p []byte) (int, error) {
+	c.writes++
+	if c.writes == 1 {
+		return len(p), nil
+	}
+	return min(len(p), 17), os.ErrDeadlineExceeded
+}
+
+func TestBinaryWriteFailureDiscardsStreamWithoutReplay(t *testing.T) {
+	local, peer := net.Pipe()
+	defer peer.Close()
+	conn := &interruptedWriteConn{Conn: local}
+	c := New("")
+	c.Conn, c.binaryData = conn, true
+	defer c.Close()
+	if _, err := c.Write(1, 2, make([]byte, 256<<10)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("write error = %v", err)
+	}
+	if c.Conn != nil || c.binaryData || len(c.disconnected) != 1 || conn.writes != 2 {
+		t.Fatalf("unexpected state after failed data: connected=%t binary=%t notifications=%d writes=%d", c.Conn != nil, c.binaryData, len(c.disconnected), conn.writes)
+	}
+	if _, err := c.Write(1, 2, []byte("new")); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("subsequent write reused failed stream: %v", err)
+	}
+}
+
 func TestRPCDeadlineDiscardsConnectionAndWakesMaintenance(t *testing.T) {
 	c := New("")
 	local, peer := net.Pipe()
@@ -84,9 +115,9 @@ func TestQueuedRPCExpiresWithoutClosingHealthyStream(t *testing.T) {
 			}
 			header.Opcode++
 			header.Flags = protocol.FlagResponse
-			frame, err := transport.EncodeFrame(header, reply)
+			frame, err := transport.PrepareFrame(header, reply)
 			if err == nil {
-				err = writeFull(peer, frame)
+				err = frame.Send(peer)
 			}
 			if err != nil {
 				result <- err

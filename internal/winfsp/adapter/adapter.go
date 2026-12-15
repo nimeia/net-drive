@@ -49,6 +49,12 @@ func (a *Adapter) OpenDirectory(path string) (OpenResult, error) {
 func (a *Adapter) ReadDirectory(handleID uint64, cookie uint64, maxEntries uint32) (DirectoryPage, error) {
 	return a.mount.ReadDirectory(handleID, cookie, maxEntries)
 }
+func (a *Adapter) ReadDirectoryAfter(handleID uint64, marker string, emit func(mountcore.FileInfo) bool) (bool, error) {
+	return a.mount.ReadDirectoryAfter(handleID, marker, emit)
+}
+func (a *Adapter) ReadDirectoryFrom(handleID, cookie uint64, emit func(mountcore.FileInfo, uint64) bool) (bool, error) {
+	return a.mount.ReadDirectoryFrom(handleID, cookie, emit)
+}
 func (a *Adapter) Read(handleID uint64, offset int64, length uint32) (ReadResult, error) {
 	return a.mount.Read(handleID, offset, length)
 }

@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
@@ -181,6 +180,7 @@ func (s *Server) Serve(ln net.Listener) error {
 		workers.Wait()
 		s.Backend.CloseAll()
 		s.Journal.CloseAll()
+		s.SessionManager.closeAll()
 	}()
 	log.Printf("devmount server listening on %s root=%s", ln.Addr(), s.Backend.rootPath)
 	_ = s.audit("server", "listen", "success", 0, 0, "", map[string]any{"addr": ln.Addr().String(), "root": s.Backend.rootPath})
@@ -279,32 +279,29 @@ func (s *Server) dispatch(conn net.Conn, state *connectionState, header protocol
 		s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid request flags or unsupported encoding", false, nil)
 		return
 	}
+	var dispatch func(net.Conn, protocol.Header, []byte)
 	switch header.Channel {
 	case protocol.ChannelControl:
 		s.dispatchControl(conn, state, header, payload)
+		return
 	case protocol.ChannelMetadata:
-		if !s.requireActiveSession(conn, state, header) {
-			return
-		}
-		s.dispatchMetadata(conn, header, payload)
+		dispatch = s.dispatchMetadata
 	case protocol.ChannelData:
-		if !s.requireActiveSession(conn, state, header) {
-			return
-		}
-		s.dispatchData(conn, header, payload)
+		dispatch = s.dispatchData
 	case protocol.ChannelEvents:
-		if !s.requireActiveSession(conn, state, header) {
-			return
-		}
-		s.dispatchEvents(conn, header, payload)
+		dispatch = s.dispatchEvents
 	case protocol.ChannelRecovery:
-		if !s.requireActiveSession(conn, state, header) {
-			return
-		}
-		s.dispatchRecovery(conn, header, payload)
+		dispatch = s.dispatchRecovery
 	default:
 		s.writeError(conn, header, protocol.ErrUnsupportedOp, "channel not implemented", false, nil)
+		return
 	}
+	session := s.requireActiveSession(conn, state, header)
+	if session == nil {
+		return
+	}
+	defer session.inFlight.Add(-1)
+	dispatch(conn, header, payload)
 }
 
 func (s *Server) noteConnectionFault(err error) {
@@ -935,34 +932,34 @@ func (s *Server) dispatchRecovery(conn net.Conn, header protocol.Header, payload
 	}
 }
 
-func (s *Server) requireActiveSession(conn net.Conn, state *connectionState, header protocol.Header) bool {
+func (s *Server) requireActiveSession(conn net.Conn, state *connectionState, header protocol.Header) *sessionRecord {
 	if state == nil || !state.authenticated {
 		s.writeError(conn, header, protocol.ErrAuthRequired, "authenticated session required", false, nil)
-		return false
+		return nil
 	}
 	if state.sessionID == 0 {
 		s.writeError(conn, header, protocol.ErrSessionNotFound, "active session required", false, nil)
-		return false
+		return nil
 	}
 	if header.SessionID != state.sessionID {
 		s.writeError(conn, header, protocol.ErrAccessDenied, "session does not belong to this connection", false, nil)
-		return false
+		return nil
 	}
-	now := s.Now()
-	session, found, active := s.SessionManager.ValidateActive(header.SessionID, now)
-	if !found {
+	session, active := s.SessionManager.beginRequest(header.SessionID, s.Now())
+	if session == nil {
 		s.writeError(conn, header, protocol.ErrSessionNotFound, "session not found", false, nil)
-		return false
+		return nil
 	}
 	if !active {
 		s.writeError(conn, header, protocol.ErrSessionExpired, "session expired", false, nil)
-		return false
+		return nil
 	}
 	if session.PrincipalID != state.principalID {
+		session.inFlight.Add(-1)
 		s.writeError(conn, header, protocol.ErrAccessDenied, "session principal mismatch", false, nil)
-		return false
+		return nil
 	}
-	return true
+	return session
 }
 
 func (s *Server) audit(category, action, outcome string, requestID, sessionID uint64, path string, details map[string]any) error {
@@ -977,14 +974,14 @@ func (s *Server) writeResponse(conn net.Conn, reqHeader protocol.Header, opcode 
 	if opcode == protocol.OpcodeReadResp && reqHeader.Flags&protocol.FlagBinary != 0 {
 		header.Flags |= protocol.FlagBinary
 	}
-	frame, err := transport.EncodeFrame(header, payload)
+	frame, err := transport.PrepareFrame(header, payload)
 	if err != nil {
 		log.Printf("encode response failed: %v", err)
 		s.auditResponse(reqHeader, "error", map[string]any{"stage": "encode_response"})
 		return
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(serverWriteTimeout))
-	if err := writeAll(conn, frame); err != nil {
+	if err := frame.Send(conn); err != nil {
 		log.Printf("write response failed: %v", err)
 		s.auditResponse(reqHeader, "error", map[string]any{"stage": "write_response"})
 		return
@@ -995,14 +992,14 @@ func (s *Server) writeResponse(conn net.Conn, reqHeader protocol.Header, opcode 
 func (s *Server) writeError(conn net.Conn, reqHeader protocol.Header, code protocol.ErrorCode, message string, retryable bool, details map[string]any) {
 	s.errorResponses.Add(1)
 	header := protocol.Header{Channel: reqHeader.Channel, Opcode: protocol.OpcodeErrorResp, Flags: protocol.FlagResponse | protocol.FlagError, RequestID: reqHeader.RequestID, SessionID: reqHeader.SessionID}
-	frame, err := transport.EncodeFrame(header, protocol.ErrorResp{Code: code, Message: message, Retryable: retryable, Details: details})
+	frame, err := transport.PrepareFrame(header, protocol.ErrorResp{Code: code, Message: message, Retryable: retryable, Details: details})
 	if err != nil {
 		log.Printf("encode error response failed: %v", err)
 		s.auditResponse(reqHeader, "error", map[string]any{"error_code": code, "stage": "encode_error"})
 		return
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(serverWriteTimeout))
-	if err := writeAll(conn, frame); err != nil {
+	if err := frame.Send(conn); err != nil {
 		log.Printf("write error response failed: %v", err)
 		s.auditResponse(reqHeader, "error", map[string]any{"error_code": code, "stage": "write_error"})
 		return
@@ -1019,20 +1016,6 @@ func (s *Server) auditResponse(header protocol.Header, outcome string, details m
 	if err := s.audit("request", "response", outcome, header.RequestID, header.SessionID, "", details); err != nil {
 		log.Printf("write audit record: %v", err)
 	}
-}
-
-func writeAll(w io.Writer, data []byte) error {
-	for len(data) > 0 {
-		n, err := w.Write(data)
-		if err != nil {
-			return err
-		}
-		if n <= 0 {
-			return io.ErrShortWrite
-		}
-		data = data[n:]
-	}
-	return nil
 }
 
 func (s *Server) writeBackendError(conn net.Conn, reqHeader protocol.Header, err error) {

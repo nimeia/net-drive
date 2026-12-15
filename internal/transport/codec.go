@@ -13,13 +13,14 @@ const MaxFrameSize uint32 = 16 * 1024 * 1024
 
 func EncodeFrame(header protocol.Header, payload any) ([]byte, error) {
 	if header.Flags&protocol.FlagBinary != 0 {
-		return encodeBinaryFrame(header, payload)
+		frame, err := encodeBinaryFrame(header, payload, false)
+		return frame.prefix, err
 	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal payload: %w", err)
 	}
-	buf, err := allocateFrame(header, len(payloadBytes))
+	buf, err := allocateFrame(header, len(payloadBytes), 0)
 	if err != nil {
 		return nil, err
 	}
@@ -27,17 +28,19 @@ func EncodeFrame(header protocol.Header, payload any) ([]byte, error) {
 	return buf, nil
 }
 
-func allocateFrame(header protocol.Header, size int) ([]byte, error) {
-	if uint64(protocol.HeaderLength)+uint64(size) > uint64(MaxFrameSize) {
-		return nil, fmt.Errorf("frame length %d exceeds limit %d", uint64(protocol.HeaderLength)+uint64(size), MaxFrameSize)
+// Both parts count towards the wire length and the limit. Only the inline
+// bytes need space in the frame buffer.
+func allocateFrame(header protocol.Header, inline, borrowed int) ([]byte, error) {
+	frameLen := uint64(protocol.HeaderLength) + uint64(inline) + uint64(borrowed)
+	if frameLen > uint64(MaxFrameSize) {
+		return nil, fmt.Errorf("frame length %d exceeds limit %d", frameLen, MaxFrameSize)
 	}
 	header.Magic = [4]byte{'D', 'M', 'N', 'T'}
 	header.Version = protocol.Version
 	header.HeaderLength = protocol.HeaderLength
-	header.PayloadLength = uint32(size)
+	header.PayloadLength = uint32(inline + borrowed)
 
-	frameLen := int(protocol.HeaderLength) + size
-	buf := make([]byte, 4+frameLen)
+	buf := make([]byte, 4+int(protocol.HeaderLength)+inline)
 	binary.BigEndian.PutUint32(buf[:4], uint32(frameLen))
 	writeHeader(buf[4:4+protocol.HeaderLength], header)
 	return buf, nil

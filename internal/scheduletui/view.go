@@ -161,8 +161,24 @@ func statsLine(snap schedule.Snapshot, cols int) string {
 			splicing++
 		}
 	}
-	text := fmt.Sprintf("工作区 %d    通路 %d    转发中 %d    中继 %s",
+	text := fmt.Sprintf("工作区 %d  通路 %d  转发中 %d  中继 %s",
 		len(snap.Workspaces), len(snap.Sessions), splicing, formatBytes(snap.RelayBytes))
+	limits := snap.Relay.Limits
+	if limits.MaxSessions > 0 || limits.MaxPerWorkspace > 0 {
+		text += fmt.Sprintf("  占用 %d", snap.Relay.InUse)
+		if limits.MaxSessions > 0 {
+			text += fmt.Sprintf("/%d", limits.MaxSessions)
+		}
+		if limits.MaxPerWorkspace > 0 {
+			text += fmt.Sprintf("  每区上限 %d", limits.MaxPerWorkspace)
+		}
+		if snap.Relay.Rejected > 0 {
+			text += fmt.Sprintf("  拒绝 %d", snap.Relay.Rejected)
+		}
+	}
+	if limits.BytesPerSecond > 0 {
+		text += "  限速 " + formatBytes(limits.BytesPerSecond) + "/s"
+	}
 	return pad(clip(text, cols), cols)
 }
 
@@ -253,6 +269,7 @@ func helpPanel(width int) []string {
 		"",
 		"直连建立后，挂载流量不经过中继。",
 		"这里的中继字节只统计本进程转发的负载。",
+		"中继占用含等待配对的连接，限速由所有中继双向共享。",
 		"注册凭据不会显示。",
 	}, width)
 }
@@ -303,6 +320,8 @@ func formatEvent(ev schedule.Event) string {
 		return clock + "  客户端接入 " + ev.WorkspaceID
 	case "miss":
 		return clock + "  接入失败 " + ev.WorkspaceID + " 不在线"
+	case "capacity":
+		return clock + "  接入失败 " + ev.WorkspaceID + " 中继连接数已达上限"
 	case "decide":
 		return clock + "  " + ev.WorkspaceID + " 选择" + decideLabel(ev.Path, ev.Via)
 	case "splice":

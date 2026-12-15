@@ -118,16 +118,14 @@ type Mount struct {
 	opts   Options
 
 	mu               sync.RWMutex
+	cacheGeneration  uint64
 	pathCache        map[string]cachedPath
+	cacheKeys        []string
+	cacheNext        int
+	evictedExpiry    time.Time
 	fileHandles      map[uint64]FileHandle
-	directoryHandles map[uint64]DirectoryHandle
+	directoryHandles map[uint64]openDirectory
 	nextLocalHandle  uint64
-}
-
-type cachedPath struct {
-	path      string
-	entry     protocol.NodeInfo
-	expiresAt time.Time
 }
 
 func New(client ProtocolClient, opts Options) *Mount {
@@ -154,7 +152,7 @@ func New(client ProtocolClient, opts Options) *Mount {
 			},
 		},
 		fileHandles:      map[uint64]FileHandle{},
-		directoryHandles: map[uint64]DirectoryHandle{},
+		directoryHandles: map[uint64]openDirectory{},
 		nextLocalHandle:  1,
 	}
 }
@@ -169,24 +167,11 @@ func (m *Mount) VolumeInfo() VolumeInfo {
 }
 
 func (m *Mount) Lookup(path string) (FileInfo, error) {
-	normalized, entry, err := m.resolvePath(path)
-	if err != nil {
-		return FileInfo{}, err
-	}
-	return fileInfoFromNode(normalized, entry), nil
+	return m.resolvePath(path, false)
 }
 
 func (m *Mount) GetAttr(path string) (FileInfo, error) {
-	normalized, entry, err := m.resolvePath(path)
-	if err != nil {
-		return FileInfo{}, err
-	}
-	resp, err := m.client.GetAttr(entry.NodeID)
-	if err != nil {
-		return FileInfo{}, err
-	}
-	m.cachePath(normalized, resp.Entry)
-	return fileInfoFromNode(normalized, resp.Entry), nil
+	return m.resolvePath(path, true)
 }
 
 func (m *Mount) Open(path string) (FileHandle, error) {
@@ -232,6 +217,9 @@ func (m *Mount) OpenWrite(path string, truncate bool) (FileHandle, error) {
 	info.Size = resp.Size
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if truncate {
+		m.invalidateFileLocked(info.Path)
+	}
 	id := m.allocLocalHandleLocked()
 	h := FileHandle{HandleID: id, RemoteHandleID: resp.HandleID, Path: info.Path, Info: info}
 	m.fileHandles[id] = h
@@ -267,9 +255,10 @@ func (m *Mount) Create(path string, overwrite bool) (FileHandle, error) {
 		return FileHandle{}, err
 	}
 	info := fileInfoFromNode(normalized, resp.Entry)
-	m.cachePath(normalized, resp.Entry)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.cacheGeneration++
+	m.cachePathLocked(normalized, resp.Entry)
 	id := m.allocLocalHandleLocked()
 	h := FileHandle{HandleID: id, RemoteHandleID: resp.HandleID, Path: normalized, Info: info}
 	m.fileHandles[id] = h
@@ -277,6 +266,9 @@ func (m *Mount) Create(path string, overwrite bool) (FileHandle, error) {
 }
 
 func (m *Mount) OpenDirectory(path string) (DirectoryHandle, error) {
+	m.mu.RLock()
+	generation := m.cacheGeneration
+	m.mu.RUnlock()
 	info, err := m.Lookup(path)
 	if err != nil {
 		return DirectoryHandle{}, err
@@ -284,6 +276,7 @@ func (m *Mount) OpenDirectory(path string) (DirectoryHandle, error) {
 	if !info.IsDirectory {
 		return DirectoryHandle{}, ErrNotDirectory
 	}
+	expiresAt := time.Now().Add(m.opts.PathCacheTTL)
 	resp, err := m.client.OpenDir(info.NodeID)
 	if err != nil {
 		return DirectoryHandle{}, err
@@ -292,7 +285,7 @@ func (m *Mount) OpenDirectory(path string) (DirectoryHandle, error) {
 	defer m.mu.Unlock()
 	id := m.allocLocalHandleLocked()
 	h := DirectoryHandle{HandleID: id, RemoteCursorID: resp.DirCursorID, Path: info.Path, Info: info}
-	m.directoryHandles[id] = h
+	m.directoryHandles[id] = openDirectory{DirectoryHandle: h, generation: generation, expiresAt: expiresAt}
 	return h, nil
 }
 
@@ -310,14 +303,7 @@ func (m *Mount) ReadDirectory(handleID uint64, cookie uint64, maxEntries uint32)
 	if err != nil {
 		return DirectoryPage{}, err
 	}
-	entries := make([]FileInfo, 0, len(resp.Entries))
-	for _, entry := range resp.Entries {
-		childPath := platformwindows.JoinMountPath(h.Path, entry.Name)
-		node := protocol.NodeInfo{NodeID: entry.NodeID, ParentNodeID: h.Info.NodeID, Name: entry.Name, FileType: entry.FileType, Size: entry.Size, Mode: entry.Mode, ModTime: entry.ModTime}
-		m.cachePath(childPath, node)
-		entries = append(entries, fileInfoFromNode(childPath, node))
-	}
-	return DirectoryPage{Entries: entries, NextCookie: resp.NextCookie, EOF: resp.EOF}, nil
+	return m.directoryPage(h, resp), nil
 }
 
 func (m *Mount) Read(handleID uint64, offset int64, length uint32) (ReadResult, error) {
@@ -356,6 +342,7 @@ func (m *Mount) Write(handleID uint64, offset int64, data []byte) (WriteResult, 
 	if current, ok := m.fileHandles[handleID]; ok && current.RemoteHandleID == h.RemoteHandleID {
 		current.Info.Size = resp.NewSize
 		m.fileHandles[handleID] = current
+		m.invalidateFileLocked(current.Path)
 	}
 	m.mu.Unlock()
 	return WriteResult{BytesWritten: resp.BytesWritten, NewSize: resp.NewSize}, nil
@@ -404,6 +391,7 @@ func (m *Mount) Truncate(handleID uint64, size int64) (int64, error) {
 	if current, ok := m.fileHandles[handleID]; ok && current.RemoteHandleID == h.RemoteHandleID {
 		current.Info.Size = resp.Size
 		m.fileHandles[handleID] = current
+		m.invalidateFileLocked(current.Path)
 	}
 	m.mu.Unlock()
 	return resp.Size, nil
@@ -467,16 +455,8 @@ func (m *Mount) Rename(srcPath, dstPath string, replace bool) (FileInfo, error) 
 		return FileInfo{}, err
 	}
 	m.mu.Lock()
-	srcKey := m.cacheKey(src)
-	dstKey := m.cacheKey(dst)
-	delete(m.pathCache, srcKey)
-	delete(m.pathCache, dstKey)
-	srcPrefix := strings.TrimSuffix(srcKey, "/") + "/"
-	for key := range m.pathCache {
-		if strings.HasPrefix(key, srcPrefix) {
-			delete(m.pathCache, key)
-		}
-	}
+	m.invalidatePathsLocked(map[string]struct{}{m.cacheKey(src): {}, m.cacheKey(dst): {}})
+	m.cachePathLocked(dst, resp.Entry)
 	for id, handle := range m.fileHandles {
 		suffix, ok := mountPathSuffix(handle.Path, src, m.opts.CaseSensitive)
 		if !ok {
@@ -504,7 +484,6 @@ func (m *Mount) Rename(srcPath, dstPath string, replace bool) (FileInfo, error) 
 		m.directoryHandles[id] = handle
 	}
 	m.mu.Unlock()
-	m.cachePath(dst, resp.Entry)
 	return fileInfoFromNode(dst, resp.Entry), nil
 }
 
@@ -535,7 +514,10 @@ func (m *Mount) CreateDirectory(path string) (FileInfo, error) {
 	if err != nil {
 		return FileInfo{}, err
 	}
-	m.cachePath(normalized, resp.Entry)
+	m.mu.Lock()
+	m.cacheGeneration++
+	m.cachePathLocked(normalized, resp.Entry)
+	m.mu.Unlock()
 	return fileInfoFromNode(normalized, resp.Entry), nil
 }
 
@@ -567,7 +549,7 @@ func (m *Mount) RemoveDirectory(path string) error {
 		return fmt.Errorf("remote directory was not removed")
 	}
 	m.mu.Lock()
-	delete(m.pathCache, m.cacheKey(normalized))
+	m.invalidatePathsLocked(map[string]struct{}{m.cacheKey(normalized): {}})
 	m.mu.Unlock()
 	return nil
 }
@@ -579,10 +561,10 @@ func (m *Mount) Close(handleID uint64) error {
 		_, err := m.client.CloseHandle(h.RemoteHandleID)
 		if err == nil {
 			m.mu.Lock()
-			delete(m.fileHandles, handleID)
-			if h.DeleteOnClose {
-				m.invalidatePathLocked(h.Path)
+			if current, ok := m.fileHandles[handleID]; ok && current.DeleteOnClose {
+				m.invalidateFileLocked(current.Path)
 			}
+			delete(m.fileHandles, handleID)
 			m.mu.Unlock()
 		}
 		return err
@@ -614,21 +596,26 @@ func (m *Mount) GetHandleInfo(handleID uint64) (FileInfo, error) {
 }
 
 func (m *Mount) Snapshot() Snapshot {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	now := time.Now()
 	cachedPaths := make([]string, 0, len(m.pathCache))
-	for _, cached := range m.pathCache {
+	for key, cached := range m.pathCache {
+		if cached.expired(now) {
+			m.removeCachedPathLocked(key, cached)
+			continue
+		}
 		cachedPaths = append(cachedPaths, cached.path)
 	}
-	sort.Strings(cachedPaths)
 	fileHandles := make([]FileHandle, 0, len(m.fileHandles))
 	for _, h := range m.fileHandles {
 		fileHandles = append(fileHandles, h)
 	}
 	dirHandles := make([]DirectoryHandle, 0, len(m.directoryHandles))
 	for _, h := range m.directoryHandles {
-		dirHandles = append(dirHandles, h)
+		dirHandles = append(dirHandles, h.DirectoryHandle)
 	}
+	m.mu.Unlock()
+	sort.Strings(cachedPaths)
 	return Snapshot{CachedPaths: cachedPaths, OpenFileHandles: fileHandles, OpenDirHandles: dirHandles, RootNodeID: m.opts.RootNodeID, ReadDirBatchSize: m.opts.ReadDirBatchSize, VolumeName: m.opts.VolumeName}
 }
 
@@ -664,26 +651,7 @@ func (m *Mount) ApplyRecovery(report clientcore.RecoveryReport) {
 		handle.DeleteOnClose = handle.DeleteOnClose || result.DeleteOnClose
 		m.fileHandles[localID] = handle
 	}
-	if len(nodes) > 0 {
-		expiry := time.Now().Add(m.opts.PathCacheTTL)
-		for path, cached := range m.pathCache {
-			result, ok := nodes[cached.entry.NodeID]
-			if !ok || !result.Exists || result.Error != "" ||
-				(cached.entry.NodeID != m.opts.RootNodeID && (result.Entry.Name != cached.entry.Name || result.Entry.ParentNodeID != cached.entry.ParentNodeID)) {
-				if cached.entry.FileType == protocol.FileTypeDirectory && cached.entry.NodeID != m.opts.RootNodeID {
-					// Its children can still have the same name and parent ID,
-					// even though the path leading to that parent has changed.
-					m.invalidateAllLocked()
-					break
-				}
-				delete(m.pathCache, path)
-				continue
-			}
-			cached.entry = result.Entry
-			cached.expiresAt = expiry
-			m.pathCache[path] = cached
-		}
-	}
+	m.revalidatePathsLocked(nodes)
 	recoveredCursors := make(map[uint64]protocol.RecoverDirCursorResult, len(report.DirCursors))
 	for _, result := range report.DirCursors {
 		recoveredCursors[result.PreviousDirCursorID] = result
@@ -698,16 +666,16 @@ func (m *Mount) ApplyRecovery(report clientcore.RecoveryReport) {
 			continue
 		}
 		handle.RemoteCursorID = result.DirCursorID
+		handle.resume = nil
 		m.directoryHandles[localID] = handle
 	}
 	m.mu.Unlock()
 }
 
 func (m *Mount) InvalidateEvents(events []protocol.WatchEvent) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	paths := make(map[string]struct{}, len(events))
 	for _, event := range events {
-		for _, rawPath := range []string{event.Path, event.OldPath} {
+		for _, rawPath := range [...]string{event.Path, event.OldPath} {
 			if rawPath == "" {
 				continue
 			}
@@ -715,15 +683,13 @@ func (m *Mount) InvalidateEvents(events []protocol.WatchEvent) {
 			if err != nil {
 				continue
 			}
-			key := m.cacheKey(path)
-			delete(m.pathCache, key)
-			prefix := strings.TrimSuffix(key, "/") + "/"
-			for cachedPath := range m.pathCache {
-				if strings.HasPrefix(cachedPath, prefix) {
-					delete(m.pathCache, cachedPath)
-				}
-			}
+			paths[m.cacheKey(path)] = struct{}{}
 		}
+	}
+	if len(paths) != 0 {
+		m.mu.Lock()
+		m.invalidatePathsLocked(paths)
+		m.mu.Unlock()
 	}
 }
 
@@ -734,6 +700,10 @@ func (m *Mount) InvalidateAll() {
 }
 
 func (m *Mount) invalidateAllLocked() {
+	m.cacheGeneration++
+	m.cacheKeys = nil
+	m.cacheNext = 0
+	m.evictedExpiry = time.Time{}
 	m.pathCache = map[string]cachedPath{
 		m.cacheKey("/"): {
 			path:      "/",
@@ -743,66 +713,102 @@ func (m *Mount) invalidateAllLocked() {
 	}
 }
 
-func (m *Mount) invalidatePathLocked(path string) {
+func (m *Mount) invalidateFileLocked(path string) {
+	m.cacheGeneration++
 	key := m.cacheKey(path)
-	delete(m.pathCache, key)
-	prefix := strings.TrimSuffix(key, "/") + "/"
-	for cachedPath := range m.pathCache {
-		if strings.HasPrefix(cachedPath, prefix) {
-			delete(m.pathCache, cachedPath)
+	if cached, ok := m.pathCache[key]; ok && key != "/" {
+		m.removeCachedPathLocked(key, cached)
+	}
+}
+
+// Check each cached path once per batch, even when a rename reports both
+// names multiple times. An ancestor need not have a cache entry of its own.
+func (m *Mount) invalidatePathsLocked(paths map[string]struct{}) {
+	if _, root := paths["/"]; root {
+		m.invalidateAllLocked()
+		return
+	}
+	m.cacheGeneration++
+	now := time.Now()
+	for key, cached := range m.pathCache {
+		if cached.expired(now) {
+			m.removeCachedPathLocked(key, cached)
+			continue
+		}
+		for path := key; path != ""; path = path[:strings.LastIndexByte(path, '/')] {
+			if _, match := paths[path]; match {
+				m.removeCachedPathLocked(key, cached)
+				break
+			}
 		}
 	}
 }
 
-func (m *Mount) resolvePath(input string) (string, protocol.NodeInfo, error) {
+func (m *Mount) resolvePath(input string, refresh bool) (FileInfo, error) {
 	normalized, err := platformwindows.NormalizeMountPath(input)
 	if err != nil {
-		return "", protocol.NodeInfo{}, err
+		return FileInfo{}, err
 	}
 	key := m.cacheKey(normalized)
 	m.mu.RLock()
-	if cached, ok := m.pathCache[key]; ok && time.Now().Before(cached.expiresAt) {
-		m.mu.RUnlock()
-		return normalized, cached.entry, nil
-	}
+	generation := m.cacheGeneration
+	cached, found := m.pathCache[key]
+	hit := found && time.Now().Before(cached.expiresAt)
 	m.mu.RUnlock()
-	m.mu.Lock()
-	if cached, ok := m.pathCache[key]; ok && !time.Now().Before(cached.expiresAt) {
-		delete(m.pathCache, key)
-	}
-	m.mu.Unlock()
-	parts, err := platformwindows.SplitMountPath(normalized)
-	if err != nil {
-		return "", protocol.NodeInfo{}, err
-	}
-	currentPath := "/"
 	current := protocol.NodeInfo{NodeID: m.opts.RootNodeID, ParentNodeID: m.opts.RootNodeID, FileType: protocol.FileTypeDirectory}
-	for _, part := range parts {
-		nextPath := platformwindows.JoinMountPath(currentPath, part)
-		nextKey := m.cacheKey(nextPath)
-		m.mu.RLock()
-		cached, ok := m.pathCache[nextKey]
-		m.mu.RUnlock()
-		if ok && time.Now().Before(cached.expiresAt) {
-			currentPath = nextPath
+	if hit || normalized == "/" {
+		if hit {
 			current = cached.entry
-			continue
+		}
+		if refresh {
+			resp, err := m.client.GetAttr(current.NodeID)
+			if err != nil {
+				return FileInfo{}, err
+			}
+			current = resp.Entry
+			m.cacheIfCurrent(generation, normalized, current)
+		}
+		return fileInfoFromNode(normalized, current), nil
+	}
+	if found {
+		m.mu.Lock()
+		if expired, ok := m.pathCache[key]; ok && !time.Now().Before(expired.expiresAt) {
+			m.removeCachedPathLocked(key, expired)
+		}
+		m.mu.Unlock()
+	}
+
+	// Lookup returns the same full NodeInfo as GetAttr. Only a lookup of
+	// the final component in this call can satisfy an explicit refresh.
+	end := 0
+	for part := range strings.SplitSeq(normalized[1:], "/") {
+		end += len(part) + 1
+		nextPath := normalized[:end]
+		if end != len(normalized) {
+			m.mu.RLock()
+			parent, ok := m.pathCache[m.cacheKey(nextPath)]
+			m.mu.RUnlock()
+			if ok && time.Now().Before(parent.expiresAt) {
+				current = parent.entry
+				continue
+			}
 		}
 		resp, err := m.client.Lookup(current.NodeID, part)
 		if err != nil {
-			return "", protocol.NodeInfo{}, fmt.Errorf("lookup %s: %w", nextPath, err)
+			return FileInfo{}, fmt.Errorf("lookup %s: %w", nextPath, err)
 		}
-		currentPath = nextPath
 		current = resp.Entry
-		m.cachePath(currentPath, current)
+		m.cacheIfCurrent(generation, nextPath, current)
 	}
-	return normalized, current, nil
+	return fileInfoFromNode(normalized, current), nil
 }
 
-func (m *Mount) cachePath(path string, entry protocol.NodeInfo) {
+func (m *Mount) cacheIfCurrent(generation uint64, path string, entry protocol.NodeInfo) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.pathCache[m.cacheKey(path)] = cachedPath{path: path, entry: entry, expiresAt: time.Now().Add(m.opts.PathCacheTTL)}
+	if generation == m.cacheGeneration {
+		m.cachePathLocked(path, entry)
+	}
 }
 
 func (m *Mount) cacheKey(path string) string {

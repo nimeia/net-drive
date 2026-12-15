@@ -49,6 +49,7 @@ type Snapshot struct {
 	Events     []Event
 	PeerBytes  int64
 	RelayBytes int64
+	Relay      RelayStats
 }
 
 type workspaceInfo struct {
@@ -137,6 +138,7 @@ func (s *Service) Snapshot() Snapshot {
 		Events:     events,
 		PeerBytes:  s.PeerBytes(),
 		RelayBytes: s.RelayBytes(),
+		Relay:      s.relays.snapshot(),
 	}
 }
 

@@ -91,14 +91,26 @@ func TestUDPWindowRolloverAndReceiveBound(t *testing.T) {
 	s.acceptData(0, []byte("other"))
 	s.acceptData(^uint32(0), []byte("a"))
 	s.acceptData(^uint32(0), []byte("dup"))
-	if string(s.incoming) != "ab" || s.expect != 1 {
-		t.Fatalf("rollover %q next %d", s.incoming, s.expect)
+	if s.incoming.String() != "ab" || s.expect != 1 {
+		t.Fatalf("rollover %q next %d", s.incoming.String(), s.expect)
 	}
-	s.incoming = make([]byte, udpReceiveLimit-udpPayload)
+	s.incoming.Reset()
+	s.incoming.Write(make([]byte, udpReceiveLimit-udpPayload))
 	s.acceptData(2, make([]byte, udpPayload))
 	s.acceptData(1, make([]byte, udpPayload))
-	if len(s.incoming) != udpReceiveLimit || s.expect != 2 || s.reordered[2] != nil {
+	if s.incoming.Len() != udpReceiveLimit || s.expect != 2 || s.reordered[2] != nil {
 		t.Fatal("receiver exceeded its buffer limit")
+	}
+	if _, err := io.ReadFull(s, make([]byte, udpReceiveLimit)); err != nil {
+		t.Fatal(err)
+	}
+	if s.incoming.Cap() != 0 {
+		t.Fatalf("drained stream retained %d bytes", s.incoming.Cap())
+	}
+	s.acceptData(2, []byte("next"))
+	var got [4]byte
+	if _, err := io.ReadFull(s, got[:]); err != nil || string(got[:]) != "next" {
+		t.Fatalf("read after draining receive window: %q %v", got, err)
 	}
 }
 

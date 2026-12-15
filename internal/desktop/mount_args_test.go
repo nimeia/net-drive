@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -47,7 +48,21 @@ func serveMountTestWorkspace(t *testing.T, srv *server.Server, ln net.Listener) 
 	})
 }
 
-func TestMountArgumentsUseLocalEndpoint(t *testing.T) {
+type mountFixture struct {
+	manager    *Manager
+	config     WorkspaceConfig
+	scheduler  *schedule.Service
+	argsFile   string
+	serverAddr string
+}
+
+func newMountFixture(t *testing.T) mountFixture {
+	t.Helper()
+	return newMountFixtureWithCandidates(t, nil, nil)
+}
+
+func newMountFixtureWithCandidates(t *testing.T, tcp, udp []string) mountFixture {
+	t.Helper()
 	const (
 		mountToken      = "integration-test-token"
 		relayCredential = "relay-registration-credential"
@@ -68,20 +83,23 @@ func TestMountArgumentsUseLocalEndpoint(t *testing.T) {
 		t.Fatalf("Listen() error = %v", err)
 	}
 	t.Cleanup(func() { _ = schedLn.Close() })
-	go func() { _ = schedule.NewService().Serve(schedLn) }()
+	scheduler := schedule.NewService()
+	go func() { _ = scheduler.Serve(schedLn) }()
 
 	registration, err := schedule.ServeWorkspace(t.Context(), schedule.JoinConfig{
-		SchedAddr:   schedLn.Addr().String(),
-		WorkspaceID: workspaceID,
-		Credential:  relayCredential,
-		BridgeAddr:  serverLn.Addr().String(),
+		SchedAddr:    schedLn.Addr().String(),
+		WorkspaceID:  workspaceID,
+		Credential:   relayCredential,
+		BridgeAddr:   serverLn.Addr().String(),
+		AdvertiseTCP: tcp,
+		AdvertiseUDP: udp,
 	})
 	if err != nil {
 		t.Fatalf("ServeWorkspace() error = %v", err)
 	}
 	t.Cleanup(func() { _ = registration.Close() })
 
-	argsFile := t.TempDir() + string(os.PathSeparator) + "mount-args.txt"
+	argsFile := filepath.Join(t.TempDir(), "mount-args.txt")
 	previousWinFsp := lookupWinFsp
 	previousDrive := lookupDriveFree
 	previousMount := lookupMountPoint
@@ -108,7 +126,7 @@ func TestMountArgumentsUseLocalEndpoint(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = manager.Unmount() })
 
-	status, err := manager.Mount(WorkspaceConfig{
+	config := WorkspaceConfig{
 		Name:            "devmount",
 		Address:         "203.0.113.10:17890",
 		Workspace:       "/workspace",
@@ -117,9 +135,19 @@ func TestMountArgumentsUseLocalEndpoint(t *testing.T) {
 		ScheduleAddr:    schedLn.Addr().String(),
 		WorkspaceID:     workspaceID,
 		RelayCredential: relayCredential,
-	})
+	}
+	return mountFixture{manager: manager, config: config, scheduler: scheduler, argsFile: argsFile, serverAddr: serverLn.Addr().String()}
+}
+
+func TestMountArgumentsUseLocalEndpoint(t *testing.T) {
+	f := newMountFixture(t)
+	manager, argsFile := f.manager, f.argsFile
+	status, err := manager.Mount(f.config)
 	if err != nil {
 		t.Fatalf("Mount() status=%+v error=%v", status, err)
+	}
+	if got := len(f.scheduler.Snapshot().Sessions); got != 2 {
+		t.Fatalf("mount without prior check used %d routes, want separate check and mount", got)
 	}
 	data, err := os.ReadFile(argsFile)
 	if err != nil {
@@ -140,10 +168,10 @@ func TestMountArgumentsUseLocalEndpoint(t *testing.T) {
 	if host != "127.0.0.1" || port == "" {
 		t.Fatalf("-addr = %q, want a local host:port endpoint", dialAddr)
 	}
-	if dialAddr == serverLn.Addr().String() || dialAddr == workspaceID {
+	if dialAddr == f.serverAddr || dialAddr == f.config.WorkspaceID {
 		t.Fatalf("-addr = %q, want the local endpoint", dialAddr)
 	}
-	if strings.Contains(string(data), relayCredential) || strings.Contains(string(data), workspaceID) {
+	if strings.Contains(string(data), f.config.Token) || strings.Contains(string(data), f.config.RelayCredential) || strings.Contains(string(data), f.config.WorkspaceID) {
 		t.Fatalf("mount arguments include scheduling identity:\n%s", data)
 	}
 	if strings.Contains(string(data), "-tls-") {
@@ -154,5 +182,105 @@ func TestMountArgumentsUseLocalEndpoint(t *testing.T) {
 	}
 	if _, err := os.Stat(argsFile + ".stopped"); err != nil {
 		t.Fatalf("mount process did not finish graceful shutdown: %v", err)
+	}
+}
+
+func TestScheduledCheckConsumedByNextMount(t *testing.T) {
+	f := newMountFixture(t)
+	if _, err := f.manager.Check(f.config); err != nil {
+		t.Fatal(err)
+	}
+	f.config.Drive = "w:"
+	f.config.ReadOnly = true
+	status, err := f.manager.Mount(f.config)
+	if err != nil || status.Workspace.Drive != "W" || !status.Workspace.ReadOnly {
+		t.Fatalf("mount did not apply the final drive and mode: %v", err)
+	}
+	sessions := f.scheduler.Snapshot().Sessions
+	if len(sessions) != 2 || sessions[0].Ticket == sessions[1].Ticket {
+		t.Fatalf("expected exactly two independent routes for Check and Mount, got %d", len(sessions))
+	}
+	if f.manager.checked != nil {
+		t.Fatal("mount retained a used check")
+	}
+}
+
+func TestScheduledMountRechecksLocalEnvironment(t *testing.T) {
+	for _, what := range []string{"driver", "drive"} {
+		t.Run(what, func(t *testing.T) {
+			f := newMountFixture(t)
+			if _, err := f.manager.Check(f.config); err != nil {
+				t.Fatal(err)
+			}
+			if what == "driver" {
+				lookupWinFsp = func() string { return "" }
+			} else {
+				f.config.Drive = "W"
+				lookupDriveFree = func(drive string) bool { return drive != "W" }
+			}
+			if _, err := f.manager.Mount(f.config); err == nil {
+				t.Fatal("mount accepted a failed local check")
+			}
+			if f.manager.checked != nil || len(f.scheduler.Snapshot().Sessions) != 1 {
+				t.Fatal("local failure retained the check or opened another route")
+			}
+		})
+	}
+}
+
+func TestScheduledMountRejectsChangedToken(t *testing.T) {
+	f := newMountFixture(t)
+	if _, err := f.manager.Check(f.config); err != nil {
+		t.Fatal(err)
+	}
+	f.config.Token = "different-token"
+	if _, err := f.manager.Mount(f.config); err == nil || strings.Contains(err.Error(), f.config.Token) {
+		t.Fatal("expected a redacted authentication failure on token change")
+	}
+	if f.manager.checked != nil || len(f.scheduler.Snapshot().Sessions) != 2 {
+		t.Fatal("failed recheck must consume the old check and avoid a mount route")
+	}
+}
+
+func TestFailedWorkspaceSwitchDiscardsPreviousCheck(t *testing.T) {
+	f := newMountFixture(t)
+	if _, err := f.manager.Check(f.config); err != nil {
+		t.Fatal(err)
+	}
+	other := f.config
+	other.WorkspaceID = "not-registered"
+	if _, err := f.manager.Check(other); err == nil {
+		t.Fatal("unregistered workspace passed check")
+	}
+	if _, err := f.manager.Mount(f.config); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(f.scheduler.Snapshot().Sessions); got != 3 {
+		t.Fatalf("original workspace should be checked again after a failed switch, total routes %d, want 3", got)
+	}
+}
+
+func TestScheduledMountStartupFailureConsumesCheck(t *testing.T) {
+	f := newMountFixture(t)
+	if _, err := f.manager.Check(f.config); err != nil {
+		t.Fatal(err)
+	}
+	binary := f.manager.mountBinary
+	f.manager.mountBinary = filepath.Join(t.TempDir(), "invalid.exe")
+	if err := os.WriteFile(f.manager.mountBinary, []byte("not an executable"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.manager.Mount(f.config); err == nil {
+		t.Fatal("invalid executable started")
+	}
+	if f.manager.checked != nil || f.manager.tunnel != nil || len(f.manager.sensitiveValues) != 0 {
+		t.Fatal("failed mount retained check, tunnel or credentials")
+	}
+	f.manager.mountBinary = binary
+	if _, err := f.manager.Mount(f.config); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(f.scheduler.Snapshot().Sessions); got != 4 {
+		t.Fatalf("retry must do a fresh check and mount, total routes %d, want 4", got)
 	}
 }

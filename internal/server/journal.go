@@ -12,6 +12,7 @@ import (
 
 type watchSubscription struct {
 	ID             uint64
+	recoveredFrom  uint64
 	OwnerSessionID uint64
 	NodeID         uint64
 	RelPath        string
@@ -267,64 +268,48 @@ func (j *journalBroker) Resubscribe(specs []protocol.ResubscribeSpec) ([]protoco
 func (j *journalBroker) ResubscribeForSession(sessionID uint64, specs []protocol.ResubscribeSpec) ([]protocol.ResubscribeResult, error) {
 	results := make([]protocol.ResubscribeResult, 0, len(specs))
 	for _, spec := range specs {
-		recoveryKey := recoveredWatchKey{sessionID: sessionID, previousWatchID: spec.PreviousWatchID}
-		j.mu.RLock()
-		recoveredWatchID, recovered := j.recoveredWatches[recoveryKey]
-		recoveredWatchPtr := j.watches[recoveredWatchID]
-		var recoveredWatch watchSubscription
-		if recoveredWatchPtr != nil {
-			recoveredWatch = *recoveredWatchPtr
-		}
-		j.mu.RUnlock()
-		if recovered && recoveredWatchPtr != nil && recoveredWatch.OwnerSessionID == sessionID {
-			results = append(results, protocol.ResubscribeResult{
-				PreviousWatchID: spec.PreviousWatchID,
-				WatchID:         recoveredWatch.ID,
-				StartSeq:        recoveredWatch.AckedSeq,
-				AckedSeq:        recoveredWatch.AckedSeq,
-			})
-			continue
-		}
-
-		startSeq := spec.AfterSeq
-		j.mu.RLock()
-		oldWatchPtr, ok := j.watches[spec.PreviousWatchID]
-		var oldWatch watchSubscription
-		if oldWatchPtr != nil {
-			oldWatch = *oldWatchPtr
-		}
-		j.mu.RUnlock()
-		if ok && oldWatch.OwnerSessionID == sessionID {
-			if spec.NodeID == 0 {
-				spec.NodeID = oldWatch.NodeID
-			}
-			if startSeq < oldWatch.AckedSeq {
-				startSeq = oldWatch.AckedSeq
-			}
-		}
-		relPath, err := j.backend.RelPathByNodeID(spec.NodeID)
-		if err != nil {
-			results = append(results, protocol.ResubscribeResult{PreviousWatchID: spec.PreviousWatchID, Error: err.Error()})
-			continue
-		}
-		watchID := j.nextWatchID.Add(1)
-		j.mu.Lock()
-		if ok && oldWatch.OwnerSessionID == sessionID {
-			delete(j.watches, spec.PreviousWatchID)
-			for key, recoveredWatchID := range j.recoveredWatches {
-				if recoveredWatchID == spec.PreviousWatchID {
-					delete(j.recoveredWatches, key)
-				}
-			}
-		}
-		j.watches[watchID] = &watchSubscription{ID: watchID, OwnerSessionID: sessionID, NodeID: spec.NodeID, RelPath: relPath, Recursive: spec.Recursive, AckedSeq: startSeq}
-		if spec.PreviousWatchID != 0 {
-			j.recoveredWatches[recoveryKey] = watchID
-		}
-		j.mu.Unlock()
-		results = append(results, protocol.ResubscribeResult{PreviousWatchID: spec.PreviousWatchID, WatchID: watchID, StartSeq: startSeq, AckedSeq: startSeq})
+		results = append(results, j.resubscribeOne(sessionID, spec))
 	}
 	return results, nil
+}
+
+func (j *journalBroker) resubscribeOne(sessionID uint64, spec protocol.ResubscribeSpec) protocol.ResubscribeResult {
+	// Concurrent retries on different connections must observe one replacement
+	// and the last acknowledgement accepted for the old watch.
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	key := recoveredWatchKey{sessionID, spec.PreviousWatchID}
+	if watch := j.watches[j.recoveredWatches[key]]; watch != nil && watch.OwnerSessionID == sessionID {
+		return protocol.ResubscribeResult{PreviousWatchID: spec.PreviousWatchID, WatchID: watch.ID, StartSeq: watch.AckedSeq, AckedSeq: watch.AckedSeq}
+	}
+	old := j.watches[spec.PreviousWatchID]
+	if old != nil && old.OwnerSessionID == sessionID {
+		if spec.NodeID == 0 {
+			spec.NodeID = old.NodeID
+		}
+		spec.AfterSeq = max(spec.AfterSeq, old.AckedSeq)
+	}
+	relPath, err := j.backend.RelPathByNodeID(spec.NodeID)
+	if err != nil {
+		return protocol.ResubscribeResult{PreviousWatchID: spec.PreviousWatchID, Error: err.Error()}
+	}
+	if old != nil && old.OwnerSessionID == sessionID {
+		j.removeWatchLocked(old)
+	}
+	watchID := j.nextWatchID.Add(1)
+	j.watches[watchID] = &watchSubscription{
+		ID: watchID, recoveredFrom: spec.PreviousWatchID, OwnerSessionID: sessionID,
+		NodeID: spec.NodeID, RelPath: relPath, Recursive: spec.Recursive, AckedSeq: spec.AfterSeq,
+	}
+	if spec.PreviousWatchID != 0 {
+		j.recoveredWatches[key] = watchID
+	}
+	return protocol.ResubscribeResult{PreviousWatchID: spec.PreviousWatchID, WatchID: watchID, StartSeq: spec.AfterSeq, AckedSeq: spec.AfterSeq}
+}
+
+func (j *journalBroker) removeWatchLocked(watch *watchSubscription) {
+	delete(j.watches, watch.ID)
+	delete(j.recoveredWatches, recoveredWatchKey{watch.OwnerSessionID, watch.recoveredFrom})
 }
 
 func (j *journalBroker) UnsubscribeForSession(sessionID, watchID uint64) error {
@@ -337,26 +322,16 @@ func (j *journalBroker) UnsubscribeForSession(sessionID, watchID uint64) error {
 	if watch.OwnerSessionID != sessionID {
 		return errAccessDenied
 	}
-	delete(j.watches, watchID)
-	for key, recoveredWatchID := range j.recoveredWatches {
-		if recoveredWatchID == watchID {
-			delete(j.recoveredWatches, key)
-		}
-	}
+	j.removeWatchLocked(watch)
 	return nil
 }
 
 func (j *journalBroker) CloseSession(sessionID uint64) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	for id, watch := range j.watches {
+	for _, watch := range j.watches {
 		if watch.OwnerSessionID == sessionID {
-			delete(j.watches, id)
-		}
-	}
-	for key := range j.recoveredWatches {
-		if key.sessionID == sessionID {
-			delete(j.recoveredWatches, key)
+			j.removeWatchLocked(watch)
 		}
 	}
 }

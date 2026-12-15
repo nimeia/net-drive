@@ -73,6 +73,23 @@ func TestRenderShowsRelayStateAndHidesCredential(t *testing.T) {
 	assertFrame(t, plain, screen.Width-1, screen.Height-1)
 }
 
+func TestRenderRelayLimits(t *testing.T) {
+	snap := schedule.Snapshot{
+		Relay: schedule.RelayStats{
+			Limits: schedule.RelayLimits{MaxSessions: 10, MaxPerWorkspace: 3, BytesPerSecond: 1 << 20},
+			InUse:  4, Rejected: 2,
+		},
+		Events: []schedule.Event{{Kind: "capacity", WorkspaceID: "lab"}},
+	}
+	plain := stripANSI(Render(Screen{Width: 120, Height: 28, Snap: snap}))
+	for _, want := range []string{"占用 4/10", "每区上限 3", "拒绝 2", "限速 1.0 MB/s", "lab 中继连接数已达上限"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("missing %q in %s", want, plain)
+		}
+	}
+	assertFrame(t, plain, 119, 27)
+}
+
 func TestRenderEmptyAndHelp(t *testing.T) {
 	screen := Screen{Addr: "127.0.0.1:17900", Width: 80, Height: 24, Now: time.Now(), Started: time.Now()}
 	plain := stripANSI(Render(screen))

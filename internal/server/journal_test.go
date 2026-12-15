@@ -299,3 +299,50 @@ func TestJournalResubscribeIsIdempotentAndReplacesOldWatch(t *testing.T) {
 		t.Fatal("old watch still exists after resubscribe")
 	}
 }
+
+func TestJournalConcurrentResubscribe(t *testing.T) {
+	backend, err := newMetadataBackend(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sessionID = 42
+	j := newJournalBroker(backend, time.Now, 16)
+	id, _, err := j.SubscribeForSession(sessionID, backend.RootNodeID(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for round := range 32 {
+		spec := protocol.ResubscribeSpec{PreviousWatchID: id, NodeID: backend.RootNodeID(), Recursive: true}
+		var wg sync.WaitGroup
+		var ids [16]uint64
+		start := make(chan struct{})
+		for i := range ids {
+			wg.Go(func() {
+				<-start
+				results, err := j.ResubscribeForSession(sessionID, []protocol.ResubscribeSpec{spec})
+				if err != nil || len(results) != 1 || results[0].Error != "" {
+					t.Errorf("resubscribe: results=%+v err=%v", results, err)
+					return
+				}
+				ids[i] = results[0].WatchID
+			})
+		}
+		close(start)
+		wg.Wait()
+		if _, watches := j.Counts(); watches != 1 || len(j.recoveredWatches) != 1 {
+			t.Fatalf("round %d: %d watches, %d recovery records", round, watches, len(j.recoveredWatches))
+		}
+		id = ids[0]
+		for _, got := range ids {
+			if got == 0 || got != id {
+				t.Fatalf("round %d: conflicting watch IDs %v", round, ids)
+			}
+		}
+	}
+	if err := j.UnsubscribeForSession(sessionID, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, watches := j.Counts(); watches != 0 || len(j.recoveredWatches) != 0 {
+		t.Fatalf("unsubscribe left %d watches and %d recovery records", watches, len(j.recoveredWatches))
+	}
+}

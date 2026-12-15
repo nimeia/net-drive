@@ -21,6 +21,8 @@ The current code implements:
 - data channel: open / create / read / write / flush / truncate / set-delete-on-close / close
 - events channel: subscribe / poll events / ack / resync snapshot
 - recovery channel: recover handles / revalidate nodes / resubscribe watches
+- [scheduled connections](docs/architecture/windows-first.md#scheduled-connections) with TCP, UDP address discovery, automatic relay fallback and [optional relay limits](docs/architecture/windows-first.md#relay-limits)
+- [desktop diagnostics](docs/architecture/windows-first.md#desktop-diagnostics) with live transfer rates, route changes, failure reasons and shareable JSON reports
 - metadata cache / negative cache / dir snapshot cache / root prefetch
 - workspace profile / hot dir-file prefetch / small-file cache / priority-aware prefetch
 - product-facing runtime pieces: JSON config, `/healthz`, `/status`, JSONL audit log, build/package scripts
@@ -39,6 +41,7 @@ It does not yet implement:
 ```text
 cmd/
   devmount-server/
+  devmount-schedule/
   devmount-client/
   devmount-winfsp/
   devmount-client-win32/
@@ -51,6 +54,7 @@ internal/
   client/      # compatibility wrapper for the demo CLI
   clientcore/  # protocol-facing runtime core for future WinFsp mount work
   mountcore/  # platform-neutral mount runtime for WinFsp-facing flows
+  schedule/   # workspace discovery, direct connections and relay
   winclientruntime/  # product-facing mount runtime state machine for the Windows shell
   platform/windows/  # Windows-specific path helpers and later semantic translators
   protocol/
@@ -100,6 +104,8 @@ go test ./internal/benchgate
 
 ```bash
 go test ./internal/server ./internal/transport -bench . -run '^$'
+go test -run '^$' -bench 'Benchmark(ScheduledRelayTransfer|RelayBuffers)$' -benchmem ./tests/integration ./internal/schedule
+go test -run '^$' -bench 'Benchmark(ColdGetAttr|InvalidateEvents|NativeDirectoryContinuation|FuseDirectoryContinuation)$' -benchmem ./internal/mountcore ./internal/winfsp
 ./scripts/benchmark_gate.sh
 ```
 
@@ -298,6 +304,20 @@ Apply a first-pass Windows host backfill patch:
 - Backfill validation: `scripts/backfill-windows-validation.ps1`
 - Finalize release closure / issue list / fix plan / RC: `scripts/finalize-windows-release.ps1`
 - Package RC directory: `scripts/package-windows-rc.ps1`
+
+## Scheduled TLS recovery soak
+
+For short checks of latency, jitter, packet loss and a network switch during a write, see the [weak-link tests](docs/architecture/windows-first.md#weak-link-tests).
+
+Run the scheduler, workspace server and four concurrent mounts on loopback with a temporary workspace. This test uses the Go mount layer and requires no WinFsp installation.
+
+```powershell
+go test -count=1 -v -timeout=5m -run '^TestScheduledTLSMountSoak$' ./tests/integration -args -schedule-soak=3m -schedule-clients=4
+```
+
+Each client overwrites one 4 KiB file, flushes it and verifies the previous contents before the next write. About every two seconds the test disconnects the workspace between writes and registers it again. It checks UDP and relay traffic, session identity, file handles, directory reads and event delivery. Cleanup checks that connections, relay slots, open handles, directory cursors and watches return to zero. Session records remain available for their lease period.
+
+The default test runs two disconnects with two clients. Timed runs support 1 to 16 clients and log the Go heap after garbage collection and the goroutine count every five disconnects. Compare samples on the same route. Allow extra time for setup and recovery when setting `-timeout`.
 
 ## Sampled soak with runtime snapshot
 

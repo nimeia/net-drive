@@ -203,20 +203,13 @@ func (fs *fuseFileSystem) Readdir(
 	if offset < 0 {
 		return -fuse.EINVAL
 	}
-	if offset == 0 {
+	if offset < 2 {
 		var stat fuse.Stat_t
 		if status := fs.Getattr(path, &stat, invalidFuseHandle); status != 0 {
 			return status
 		}
-		if !fill(".", &stat, 1) {
+		if offset == 0 && !fill(".", &stat, 1) {
 			return 0
-		}
-		offset = 1
-	}
-	if offset == 1 {
-		var stat fuse.Stat_t
-		if status := fs.Getattr(path, &stat, invalidFuseHandle); status != 0 {
-			return status
 		}
 		if !fill("..", &stat, 2) {
 			return 0
@@ -224,30 +217,15 @@ func (fs *fuseFileSystem) Readdir(
 		offset = 2
 	}
 
-	cookie := uint64(offset - 2)
-	for {
-		requested := cookie
-		page, status := fs.callbacks.ReadDirectory(handleID, cookie, 256)
-		if status != StatusSuccess {
-			return fuseErrno(status)
-		}
-		for i := range page.Entries {
-			entry := page.Entries[i]
-			var stat fuse.Stat_t
-			fillFuseStat(&stat, entry)
-			cookie++
-			if !fill(entry.Name, &stat, int64(cookie)+2) {
-				return 0
-			}
-		}
-		if page.EOF {
-			return 0
-		}
-		if page.NextCookie <= requested {
-			return -fuse.EIO
-		}
-		cookie = page.NextCookie
+	_, err := fs.callbacks.adapter.ReadDirectoryFrom(handleID, uint64(offset-2), func(entry FileInfo, next uint64) bool {
+		var stat fuse.Stat_t
+		fillFuseStat(&stat, entry)
+		return fill(entry.Name, &stat, int64(next)+2)
+	})
+	if err != nil {
+		return fuseErrno(mapError(err))
 	}
+	return 0
 }
 
 func (fs *fuseFileSystem) Releasedir(_ string, handleID uint64) int {

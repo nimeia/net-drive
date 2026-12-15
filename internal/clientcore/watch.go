@@ -3,8 +3,6 @@ package clientcore
 import (
 	"context"
 	"errors"
-	"io"
-	"net"
 	"time"
 
 	"developer-mount/internal/protocol"
@@ -145,11 +143,8 @@ func (c *Client) MaintainWatch(ctx context.Context, opts WatchOptions) error {
 					return err
 				}
 			}
-			if _, err := c.AckEvents(watch.WatchID, snapshot.SnapshotSeq); err != nil {
-				if !retryableWatchError(err) {
-					return err
-				}
-				continue
+			if _, err := c.AckEvents(watch.WatchID, snapshot.SnapshotSeq); err != nil && !retryableWatchError(err) {
+				return err
 			}
 		} else if len(resp.Events) > 0 {
 			if opts.OnEvents != nil {
@@ -158,11 +153,8 @@ func (c *Client) MaintainWatch(ctx context.Context, opts WatchOptions) error {
 				}
 			}
 			lastSeq := resp.Events[len(resp.Events)-1].EventSeq
-			if _, err := c.AckEvents(watch.WatchID, lastSeq); err != nil {
-				if !retryableWatchError(err) {
-					return err
-				}
-				continue
+			if _, err := c.AckEvents(watch.WatchID, lastSeq); err != nil && !retryableWatchError(err) {
+				return err
 			}
 		}
 
@@ -184,17 +176,5 @@ func (c *Client) trackedWatch(nodeID uint64, recursive bool) (TrackedWatch, bool
 }
 
 func retryableWatchError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var protocolErr *ProtocolError
-	if errors.As(err, &protocolErr) {
-		return protocolErr.Retryable ||
-			protocolErr.Code == protocol.ErrAuthRequired ||
-			protocolErr.Code == protocol.ErrSessionExpired ||
-			protocolErr.Code == protocol.ErrSessionNotFound ||
-			protocolErr.Code == protocol.ErrWatchNotFound
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, ErrNotConnected)
+	return isTransientClientError(err) || hasProtocolCode(err, protocol.ErrAuthRequired, protocol.ErrWatchNotFound)
 }

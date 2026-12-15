@@ -65,11 +65,19 @@ func TestServerShutdownDisconnectsExistingClient(t *testing.T) {
 }
 
 func TestScheduledTLSRecoveryReusesLocalAddress(t *testing.T) {
+	t.Run("relay disconnect", func(t *testing.T) { checkScheduledTLSRecovery(t, false) })
+	t.Run("UDP disconnect and workspace re-registration", func(t *testing.T) { checkScheduledTLSRecovery(t, true) })
+}
+
+func checkScheduledTLSRecovery(t *testing.T, dropPeer bool) {
 	srvAddr, clientTLS := startTLSWorkspace(t)
 	svc, schedAddr := startScheduler(t)
-	dead := []string{"127.0.0.1:1"}
-	registerWorkspace(t, schedAddr, "resume", srvAddr, dead, dead)
-	endpoint := openClientEndpoint(t, schedAddr, "resume", dead, dead, svc)
+	udp := []string{"127.0.0.1:1"}
+	if dropPeer {
+		udp = nil
+	}
+	registration := registerWorkspace(t, schedAddr, "resume", srvAddr, []string{}, udp)
+	endpoint := openClientEndpoint(t, schedAddr, "resume", nil, udp, svc)
 	c, original := exchangeSession(t, endpoint.Addr, clientTLS, "resume")
 	defer c.Close()
 	created, err := c.Create(c.RootNodeID, "active.txt", false)
@@ -81,7 +89,17 @@ func TestScheduledTLSRecoveryReusesLocalAddress(t *testing.T) {
 	}
 	// Break the transport beneath the RPC layer. The failed request must
 	// wake maintenance before the next scheduled heartbeat (10 seconds).
-	if err := c.Conn.Close(); err != nil {
+	if dropPeer {
+		if svc.PeerBytes() == 0 || svc.RelayBytes() != 0 {
+			t.Fatal("initial session did not use UDP")
+		}
+		if err := registration.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Make UDP available again. The recovery dial must still avoid
+		// retrying the broken path for this session.
+		registerWorkspace(t, schedAddr, "resume", srvAddr, []string{}, nil)
+	} else if err := c.Conn.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.Heartbeat(); err == nil {
@@ -106,6 +124,9 @@ func TestScheduledTLSRecoveryReusesLocalAddress(t *testing.T) {
 	read, err := c.Read(id, 0, 5)
 	if err != nil || string(read.Data) != "saved" {
 		t.Fatalf("read after recovery = %q, %v", read.Data, err)
+	}
+	if svc.RelayBytes() == 0 {
+		t.Fatal("recovery did not use a new relay")
 	}
 	rejectUsedTicket(t, schedAddr, endpoint.Ticket)
 }

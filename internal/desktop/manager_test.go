@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNormalizeWorkspaceDefaults(t *testing.T) {
@@ -72,6 +73,50 @@ func TestSanitizeWorkspaceRemovesToken(t *testing.T) {
 	}
 	if config.Name != "devmount" {
 		t.Fatalf("Name = %q, want devmount", config.Name)
+	}
+}
+
+func TestScheduledCheckExpiresAndTracksRemoteSettings(t *testing.T) {
+	config := normalizeWorkspace(WorkspaceConfig{
+		Token: "test-token", Address: "files.example:17890",
+		ScheduleAddr: "schedule.example:17900", WorkspaceID: "test",
+		TLS: true, TLSCA: filepath.Join(t.TempDir(), "ca.pem"),
+	})
+	if err := os.WriteFile(config.TLSCA, []byte("first bundle"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	key, ok := checkKey(config)
+	if !ok {
+		t.Fatal("could not fingerprint config")
+	}
+	checked := scheduledCheck{key: key, expires: time.Now().Add(checkLifetime)}
+	if !checked.matches(config) {
+		t.Fatal("identical config rejected")
+	}
+	for _, change := range []func(*WorkspaceConfig){
+		func(c *WorkspaceConfig) { c.WorkspaceID = "other" },
+		func(c *WorkspaceConfig) { c.ScheduleAddr = "other.example:17900" },
+		func(c *WorkspaceConfig) { c.TLSServerName = "other.example" },
+		func(c *WorkspaceConfig) { c.TLSInsecure = true },
+		func(c *WorkspaceConfig) { c.TLS = false },
+		func(c *WorkspaceConfig) { c.Address = "other.example:17890" },
+	} {
+		changed := config
+		change(&changed)
+		if checked.matches(changed) {
+			t.Fatal("check incorrectly reused for changed connection settings")
+		}
+	}
+	expired := checked
+	expired.expires = time.Now().Add(-time.Second)
+	if expired.matches(config) {
+		t.Fatal("expired check reused")
+	}
+	if err := os.WriteFile(config.TLSCA, []byte("replacement bundle"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if checked.matches(config) {
+		t.Fatal("check reused after trust bundle changed")
 	}
 }
 
@@ -142,6 +187,10 @@ func TestDiagnosticsRedactsAuthenticationTokenFromCapturedOutput(t *testing.T) {
 		Token: token,
 	})
 	manager.captureOutput(strings.NewReader("mount failed for token " + token + "\n"))
+	status := manager.Status()
+	if len(status.Logs) != 1 || status.Logs[0] != "mount failed for token [REDACTED]" {
+		t.Fatal("captured logs did not redact the token")
+	}
 
 	data, err := json.Marshal(manager.Diagnostics())
 	if err != nil {
@@ -150,8 +199,38 @@ func TestDiagnosticsRedactsAuthenticationTokenFromCapturedOutput(t *testing.T) {
 	if strings.Contains(string(data), token) {
 		t.Fatalf("diagnostics contain authentication token: %s", data)
 	}
-	if !strings.Contains(string(data), "[REDACTED]") {
-		t.Fatalf("diagnostics do not contain the redaction marker: %s", data)
+	if strings.Contains(string(data), "mount failed") {
+		t.Fatal("diagnostics contained raw log text")
+	}
+}
+
+func TestDiagnosticsExcludesPrivateWorkspaceAndRuntimeFields(t *testing.T) {
+	const private = "private-test-value"
+	manager := NewManager(filepath.Join(t.TempDir(), private))
+	manager.state = "mounted"
+	manager.workspace = WorkspaceConfig{
+		Name: private, Address: private, Workspace: private, Token: private, Drive: private,
+		ClientInstanceID: private, TLSCA: private, TLSServerName: private,
+		ScheduleAddr: private, WorkspaceID: private, RelayCredential: private, TLS: true, ReadOnly: true,
+	}
+	manager.lastError = private
+	manager.logs = []string{private}
+	report := manager.Diagnostics()
+	data, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{private, `"workspace"`, `"lastError"`, `"logs"`, `"token"`, `"winFspPath"`, `"mountBinary"`} {
+		if strings.Contains(string(data), field) {
+			t.Fatalf("private field %q in shared report", field)
+		}
+	}
+	if report.SchemaVersion != 2 || report.Status.Mount == nil || !report.Status.Mount.Scheduled || !report.Status.Mount.ReadOnly || !report.Status.Mount.TLS {
+		t.Fatal("report lost non-identifying configuration flags")
+	}
+	manager.state = "unmounted"
+	if manager.Diagnostics().Status.Mount != nil {
+		t.Fatal("shared report included the previous mount's settings")
 	}
 }
 

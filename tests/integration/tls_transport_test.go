@@ -63,7 +63,7 @@ func TestTLSTransportHandshakeAndAuthenticatedRequest(t *testing.T) {
 	}
 }
 
-func writeTestCertificate(t *testing.T) (certFile, keyFile string) {
+func writeTestCertificate(t testing.TB) (certFile, keyFile string) {
 	t.Helper()
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

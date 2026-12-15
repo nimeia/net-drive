@@ -5,6 +5,7 @@ package winfsp
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -643,24 +644,12 @@ func goReadDirectory(fileSystem, fileContext, pattern, marker, buffer, length, b
 		nativeTraceError("native.cb.read_directory", "missing native fs context", nil)
 		return uintptr(StatusInternalError)
 	}
-	entries, status := collectDirectoryEntries(ctx.callbacks, uint64(fileContext))
-	if status != StatusSuccess {
-		nativeTraceError("native.cb.read_directory", "collectDirectoryEntries failed", map[string]string{"handle_id": fmt.Sprintf("%d", fileContext), "ntstatus": fmt.Sprintf("0x%08x", uint32(status)), "status_name": StatusName(status)})
-		return uintptr(status)
-	}
 	markerText := utf16PtrToString(marker)
 	patternText := utf16PtrToString(pattern)
-	nativeTraceInfo("native.cb.read_directory", "ReadDirectory started", map[string]string{"handle_id": fmt.Sprintf("%d", fileContext), "entries": fmt.Sprintf("%d", len(entries)), "marker": markerText, "pattern": patternText})
-	*(*uint32)(unsafe.Pointer(bytesTransferred)) = 0
-	complete := true
-	for _, entry := range entries {
-		name := entry.Name
-		if name == "" {
-			continue
-		}
-		if markerText != "" && strings.Compare(strings.ToLower(name), strings.ToLower(markerText)) <= 0 {
-			continue
-		}
+	nativeTraceInfo("native.cb.read_directory", "ReadDirectory started", map[string]string{"handle_id": fmt.Sprintf("%d", fileContext), "marker": markerText, "pattern": patternText})
+	transferred := (*uint32)(unsafe.Pointer(bytesTransferred))
+	*transferred = 0
+	complete, status := readDirectoryAfter(ctx.callbacks, uint64(fileContext), markerText, func(entry FileInfo) bool {
 		dirInfo, backing := newNativeDirInfo(entry)
 		ok, _, _ := ctx.addDirInfo.Call(
 			uintptr(unsafe.Pointer(dirInfo)),
@@ -668,17 +657,18 @@ func goReadDirectory(fileSystem, fileContext, pattern, marker, buffer, length, b
 			length,
 			bytesTransferred,
 		)
-		_ = backing
-		if ok == 0 {
-			nativeTraceInfo("native.cb.read_directory", "directory buffer filled before EOF", map[string]string{"handle_id": fmt.Sprintf("%d", fileContext), "entry": name})
-			complete = false
-			break
-		}
+		runtime.KeepAlive(backing)
+		return ok != 0
+	})
+	if status != StatusSuccess {
+		*transferred = 0
+		nativeTraceError("native.cb.read_directory", "ReadDirectory failed", map[string]string{"handle_id": fmt.Sprintf("%d", fileContext), "ntstatus": fmt.Sprintf("0x%08x", uint32(status)), "status_name": StatusName(status)})
+		return uintptr(status)
 	}
 	if complete {
 		ctx.addDirInfo.Call(0, buffer, length, bytesTransferred)
 	}
-	nativeTraceInfo("native.cb.read_directory", "ReadDirectory completed", map[string]string{"handle_id": fmt.Sprintf("%d", fileContext), "bytes_transferred": fmt.Sprintf("%d", *(*uint32)(unsafe.Pointer(bytesTransferred))), "complete": fmt.Sprintf("%t", complete)})
+	nativeTraceInfo("native.cb.read_directory", "ReadDirectory completed", map[string]string{"handle_id": fmt.Sprintf("%d", fileContext), "bytes_transferred": fmt.Sprintf("%d", *transferred), "complete": fmt.Sprintf("%t", complete)})
 	return uintptr(StatusSuccess)
 }
 
@@ -844,32 +834,23 @@ func rootDirectoryHasVisibleEntries(callbacks *Callbacks) (bool, error) {
 		return false, fmt.Errorf("open root directory: %s", StatusName(status))
 	}
 	defer callbacks.Close(handle.HandleID)
-	entries, status := collectDirectoryEntries(callbacks, handle.HandleID)
+	visible := false
+	_, status = readDirectoryAfter(callbacks, handle.HandleID, "", func(entry FileInfo) bool {
+		visible = strings.TrimSpace(entry.Name) != ""
+		return !visible
+	})
 	if status != StatusSuccess {
 		return false, fmt.Errorf("read root directory: %s", StatusName(status))
 	}
-	for _, entry := range entries {
-		if strings.TrimSpace(entry.Name) != "" {
-			return true, nil
-		}
-	}
-	return false, nil
+	return visible, nil
 }
 
-func collectDirectoryEntries(callbacks *Callbacks, handleID uint64) ([]FileInfo, NTStatus) {
-	var entries []FileInfo
-	var cookie uint64
-	for {
-		page, status := callbacks.ReadDirectory(handleID, cookie, 256)
-		if status != StatusSuccess {
-			return nil, status
-		}
-		entries = append(entries, page.Entries...)
-		if page.EOF {
-			return entries, StatusSuccess
-		}
-		cookie = page.NextCookie
+func readDirectoryAfter(callbacks *Callbacks, handleID uint64, marker string, emit func(FileInfo) bool) (bool, NTStatus) {
+	complete, err := callbacks.adapter.ReadDirectoryAfter(handleID, marker, emit)
+	if err != nil {
+		return false, mapError(err)
 	}
+	return complete, StatusSuccess
 }
 
 func resolvePathForContext(callbacks *Callbacks, handleID uint64, fileName uintptr) (string, error) {

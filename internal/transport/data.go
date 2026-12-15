@@ -15,9 +15,9 @@ const (
 	readPrefixSize  = 9  // offset, EOF
 )
 
-func encodeBinaryFrame(header protocol.Header, payload any) ([]byte, error) {
+func encodeBinaryFrame(header protocol.Header, payload any, borrow bool) (PreparedFrame, error) {
 	if header.Channel != protocol.ChannelData {
-		return nil, fmt.Errorf("binary frame on channel %d", header.Channel)
+		return PreparedFrame{}, fmt.Errorf("binary frame on channel %d", header.Channel)
 	}
 	var first uint64
 	var offset int64
@@ -38,11 +38,15 @@ func encodeBinaryFrame(header protocol.Header, payload any) ([]byte, error) {
 		}
 	}
 	if size == 0 {
-		return nil, fmt.Errorf("invalid binary frame for opcode %d and payload %T", header.Opcode, payload)
+		return PreparedFrame{}, fmt.Errorf("invalid binary frame for opcode %d and payload %T", header.Opcode, payload)
 	}
-	frame, err := allocateFrame(header, size+len(data))
+	var borrowed []byte
+	if borrow && len(data) > inlineDataLimit {
+		borrowed, data = data, nil
+	}
+	frame, err := allocateFrame(header, size+len(data), len(borrowed))
 	if err != nil {
-		return nil, err
+		return PreparedFrame{}, err
 	}
 	body := frame[4+protocol.HeaderLength:]
 	binary.BigEndian.PutUint64(body, first)
@@ -57,7 +61,7 @@ func encodeBinaryFrame(header protocol.Header, payload any) ([]byte, error) {
 		}
 	}
 	copy(body[size:], data)
-	return frame, nil
+	return PreparedFrame{prefix: frame, data: borrowed}, nil
 }
 
 func DecodeReadRequest(header protocol.Header, body []byte) (protocol.ReadReq, error) {

@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as desktop from "./desktop";
+import { clockTime, diagnosis, failureView, newRouteEvents, routeView } from "./route";
 import {
   ArrowClockwise,
+  ArrowDown,
   ArrowRight,
   ArrowSquareOut,
+  ArrowUp,
   CaretDown,
   Check,
   CheckCircle,
@@ -26,7 +29,6 @@ import {
   MagnifyingGlass,
   Minus,
   Path,
-  Play,
   Plus,
   Power,
   Pulse,
@@ -67,7 +69,7 @@ const ACTIVITY_SEED = [
     id: 3,
     type: "connection",
     title: "会话已建立",
-    detail: "127.0.0.1:17890 · 延迟 24 ms",
+    detail: "127.0.0.1:17890",
     time: "1 分钟前",
     icon: WifiHigh,
   },
@@ -89,32 +91,6 @@ const ACTIVITY_SEED = [
   },
 ];
 
-const HEALTH_CHECKS = [
-  {
-    name: "服务端",
-    description: "控制与文件服务正常响应",
-    value: "正常",
-    icon: HardDrives,
-  },
-  {
-    name: "工作区",
-    description: "远程根目录可读写",
-    value: "正常",
-    icon: FolderOpen,
-  },
-  {
-    name: "工作区监控",
-    description: "最近扫描于刚刚完成",
-    value: "正常",
-    icon: Pulse,
-  },
-  {
-    name: "WinFsp",
-    description: "Launcher 与 FUSE 运行时已就绪",
-    value: "正常",
-    icon: Wrench,
-  },
-];
 
 const WIZARD_CHECKS = [
   { id: "server", label: "服务器可达", detail: "127.0.0.1:17890" },
@@ -249,28 +225,34 @@ function Rail({ activeView, onNavigate, mountState }) {
   );
 }
 
-function TitleBar({ activeView, mountState }) {
-  const activeLabel =
-    NAV_ITEMS.find((item) => item.id === activeView)?.label ?? "工作区";
-  const healthy = mountState !== "error";
+function TitleBar({ mountState }) {
+  const health = {
+    mounted: { label: "运行正常", icon: CheckCircle, tone: "ok" },
+    unmounted: { label: "未挂载", icon: Power, tone: "idle" },
+    connecting: { label: "正在连接", icon: SpinnerGap, tone: "pending" },
+    reconnecting: { label: "正在恢复", icon: SpinnerGap, tone: "pending" },
+    error: { label: "需要处理", icon: WarningCircle, tone: "error" },
+  }[mountState] ?? { label: "未挂载", icon: Power, tone: "idle" };
+  const HealthIcon = health.icon;
 
   return (
     <header className="titlebar">
       <div className="titlebar__identity">
+        <span className="titlebar__mark" aria-hidden="true">
+          <HardDrive size={15} weight="fill" />
+        </span>
         <span className="titlebar__name">Developer Mount</span>
-        <span className="titlebar__divider" />
         <span
-          className={`titlebar__health ${healthy ? "" : "is-error"}`}
+          className={`titlebar__health titlebar__health--${health.tone}`}
           role="status"
         >
-          {healthy ? (
-            <CheckCircle size={19} weight="fill" />
-          ) : (
-            <WarningCircle size={19} weight="fill" />
-          )}
-          {healthy ? "系统运行正常" : "需要处理"}
+          <HealthIcon
+            size={15}
+            weight="fill"
+            className={health.tone === "pending" ? "spin" : undefined}
+          />
+          {health.label}
         </span>
-        <span className="titlebar__section">{activeLabel}</span>
       </div>
       <div className="window-controls" aria-label="窗口控制">
         <IconButton
@@ -330,9 +312,9 @@ function ConnectionNode({ icon: Icon, title, subtitle, status, state }) {
   );
 }
 
-function ConnectionPath({ mountState, workspace }) {
+function ConnectionPath({ mountState, workspace, route }) {
   const pending =
-    mountState === "connecting" || mountState === "reconnecting";
+    mountState === "connecting" || mountState === "reconnecting" || route?.waiting;
   const failed = mountState === "error";
 
   return (
@@ -355,8 +337,8 @@ function ConnectionPath({ mountState, workspace }) {
       <ConnectionNode
         icon={LockKey}
         title={workspace?.tls ? "TLS 隧道" : "认证通道"}
-        subtitle={workspace?.tls ? "加密通道" : "会话认证"}
-        status={failed ? "待恢复" : pending ? "验证中" : "已建立"}
+        subtitle={route?.name ?? (workspace?.tls ? "加密通道" : "会话认证")}
+        status={failed ? "待恢复" : route?.waiting ? "等待重连" : pending ? "验证中" : "已建立"}
         state={failed ? "error" : pending ? "pending" : "success"}
       />
       <div
@@ -389,24 +371,19 @@ function ConnectionPath({ mountState, workspace }) {
 function WorkspaceHero({
   mountState,
   workspace,
+  route,
   onMount,
   onUnmount,
   onOpenExplorer,
   onEditConnection,
+  onOpenDiagnostics,
 }) {
   const drive = workspace?.drive || "V";
   const name = workspace?.name || "devmount";
   const content = {
     mounted: {
       eyebrow: "开发工作区在线",
-      title: (
-        <>
-          <span>{drive}:</span>
-          <b>·</b>
-          {name}
-        </>
-      ),
-      subtitle: "已安全连接并挂载",
+      subtitle: route?.waiting ? "已挂载，等待重新连接工作区" : "已安全连接并挂载",
       primary: "在资源管理器中打开",
       primaryIcon: FolderOpen,
       secondary: "安全卸载",
@@ -414,13 +391,6 @@ function WorkspaceHero({
     },
     unmounted: {
       eyebrow: "工作区已准备就绪",
-      title: (
-        <>
-          <span>{drive}:</span>
-          <b>·</b>
-          {name}
-        </>
-      ),
       subtitle: "安全检查已通过，等待挂载",
       primary: `挂载到 ${drive}:`,
       primaryIcon: HardDrive,
@@ -429,13 +399,6 @@ function WorkspaceHero({
     },
     connecting: {
       eyebrow: "正在建立安全连接",
-      title: (
-        <>
-          <span>{drive}:</span>
-          <b>·</b>
-          {name}
-        </>
-      ),
       subtitle: workspace?.tls
         ? "正在验证 TLS 与远程工作区"
         : "正在验证身份与远程工作区",
@@ -446,13 +409,6 @@ function WorkspaceHero({
     },
     reconnecting: {
       eyebrow: "正在恢复连接",
-      title: (
-        <>
-          <span>{drive}:</span>
-          <b>·</b>
-          {name}
-        </>
-      ),
       subtitle: "连接短暂中断，正在安全恢复会话",
       primary: "正在重连…",
       primaryIcon: SpinnerGap,
@@ -461,13 +417,6 @@ function WorkspaceHero({
     },
     error: {
       eyebrow: "工作区需要处理",
-      title: (
-        <>
-          <span>{drive}:</span>
-          <b>·</b>
-          {name}
-        </>
-      ),
       subtitle: "未能恢复远程连接",
       primary: "重新尝试",
       primaryIcon: ArrowClockwise,
@@ -492,18 +441,30 @@ function WorkspaceHero({
   function handleSecondary() {
     if (mountState === "mounted") {
       onUnmount();
-    } else {
-      onEditConnection();
+      return;
     }
+    if (mountState === "reconnecting") {
+      onOpenDiagnostics();
+      return;
+    }
+    onEditConnection();
   }
 
   return (
-    <section className="workspace-hero">
+    <section className={`workspace-hero workspace-hero--${mountState}`}>
       <div className="hero-copy">
         <p className={`hero-eyebrow ${mountState === "error" ? "is-error" : ""}`}>
           {content.eyebrow}
         </p>
-        <h1>{content.title}</h1>
+        <h1>
+          <span className="hero-drive">{drive}:</span>
+          <span className="hero-name">{name}</span>
+        </h1>
+        <p className="hero-path">
+          <span>{workspace?.address || "尚未配置服务器"}</span>
+          <span className="hero-path__sep" aria-hidden="true" />
+          <span>{workspace?.workspace || "/workspace"}</span>
+        </p>
         <p
           className={`hero-subtitle ${
             mountState === "error" ? "is-error" : ""
@@ -541,23 +502,23 @@ function WorkspaceHero({
           </button>
           <button
             type="button"
-            className="text-button"
+            className="secondary-button"
             onClick={handleSecondary}
-            disabled={isBusy}
+            disabled={mountState === "connecting"}
           >
             <SecondaryIcon size={20} />
             {content.secondary}
           </button>
         </div>
       </div>
-      <ConnectionPath mountState={mountState} workspace={workspace} />
+      <ConnectionPath mountState={mountState} workspace={workspace} route={route} />
     </section>
   );
 }
 
-function StatusStrip({ mountState, workspace }) {
+function StatusStrip({ mountState, workspace, route }) {
   const reconnecting =
-    mountState === "reconnecting" || mountState === "connecting";
+    mountState === "reconnecting" || mountState === "connecting" || route?.waiting;
   const error = mountState === "error";
   const idle = mountState === "unmounted";
 
@@ -570,29 +531,35 @@ function StatusStrip({ mountState, workspace }) {
           ? "正在恢复"
           : idle
             ? "工作区未挂载"
-            : "连接稳定",
+            : route?.degraded
+              ? "重传较多"
+              : route?.name ?? "已连接",
       tone: error
         ? "error"
         : reconnecting
           ? "pending"
           : idle
             ? "muted"
-            : "success",
+            : route?.degraded
+              ? "pending"
+              : "success",
     },
     {
       icon: Clock,
-      label: error || idle ? "延迟 --" : "延迟",
-      value: error || idle ? "" : "24 ms",
-      tone: error || idle ? "muted" : "info",
+      label: route?.metric ?? "往返",
+      value: route?.value ?? "--",
+      tone: route && !route.waiting ? "info" : "muted",
     },
     {
       icon: ShieldCheck,
-      label: idle
-        ? "连接配置已验证"
-        : workspace?.tls
-          ? "TLS 已验证"
-          : "连接已认证",
-      tone: idle ? "muted" : "success",
+      label: error || reconnecting
+        ? "等待重新验证"
+        : idle
+          ? "连接配置已验证"
+          : workspace?.tls
+            ? "TLS 已验证"
+            : "连接已认证",
+      tone: error || idle || reconnecting ? "muted" : "success",
     },
     {
       icon: ArrowClockwise,
@@ -614,7 +581,7 @@ function StatusStrip({ mountState, workspace }) {
   );
 }
 
-function RecentActivity({ activities }) {
+function RecentActivity({ activities, onOpenActivity }) {
   return (
     <section className="recent-activity" aria-labelledby="recent-activity-title">
       <div className="section-heading">
@@ -622,12 +589,13 @@ function RecentActivity({ activities }) {
           <p className="section-kicker">最近活动</p>
           <h2 id="recent-activity-title">工作区事件</h2>
         </div>
-        <button type="button" className="quiet-link">
+        <button type="button" className="quiet-link" onClick={onOpenActivity}>
           查看全部
           <ArrowRight size={17} />
         </button>
       </div>
       <div className="activity-preview">
+        {!activities.length && <p className="updated-at">暂无工作区事件</p>}
         {activities.slice(0, 3).map(({ id, title, detail, time, icon: Icon }) => (
           <div className="activity-preview__row" key={id}>
             <span className="activity-preview__icon">
@@ -648,6 +616,7 @@ function RecentActivity({ activities }) {
 function WorkspaceView({
   mountState,
   workspace,
+  route,
   activities,
   winFspReady,
   onMount,
@@ -656,14 +625,13 @@ function WorkspaceView({
   onOpenWinFsp,
   onAddWorkspace,
   onEditConnection,
+  onOpenActivity,
+  onOpenDiagnostics,
 }) {
   return (
     <div className="view view--workspace">
       <div className="view-toolbar">
-        <div>
-          <p className="view-kicker">工作区</p>
-          <h2>{workspace?.name || "devmount"}</h2>
-        </div>
+        <p className="view-kicker">工作区</p>
         <button type="button" className="secondary-button" onClick={onAddWorkspace}>
           <Plus size={19} />
           添加工作区
@@ -698,13 +666,15 @@ function WorkspaceView({
       <WorkspaceHero
         mountState={mountState}
         workspace={workspace}
+        route={route}
         onMount={onMount}
         onUnmount={onUnmount}
         onOpenExplorer={onOpenExplorer}
         onEditConnection={onEditConnection}
+        onOpenDiagnostics={onOpenDiagnostics}
       />
-      <StatusStrip mountState={mountState} workspace={workspace} />
-      <RecentActivity activities={activities} />
+      <StatusStrip mountState={mountState} workspace={workspace} route={route} />
+      <RecentActivity activities={activities} onOpenActivity={onOpenActivity} />
     </div>
   );
 }
@@ -740,7 +710,7 @@ function ActivityView({ activities, onExport }) {
         </div>
         <button type="button" className="secondary-button" onClick={onExport}>
           <DownloadSimple size={19} />
-          导出日志
+          导出诊断报告
         </button>
       </div>
       <div className="filter-bar">
@@ -759,17 +729,25 @@ function ActivityView({ activities, onExport }) {
             </IconButton>
           )}
         </label>
-        <label className="select-field">
-          <span className="sr-only">事件类型</span>
-          <select value={filter} onChange={(event) => setFilter(event.target.value)}>
-            <option value="all">全部事件</option>
-            <option value="success">挂载</option>
-            <option value="connection">连接</option>
-            <option value="security">安全</option>
-            <option value="system">系统</option>
-          </select>
-          <CaretDown size={16} />
-        </label>
+        <div className="filter-chips" role="group" aria-label="事件类型">
+          {[
+            ["all", "全部"],
+            ["success", "挂载"],
+            ["connection", "连接"],
+            ["security", "安全"],
+            ["system", "系统"],
+          ].map(([id, label]) => (
+            <button
+              type="button"
+              key={id}
+              className={filter === id ? "is-active" : ""}
+              aria-pressed={filter === id}
+              onClick={() => setFilter(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
       <section className="activity-list" aria-live="polite">
         <div className="activity-list__header">
@@ -802,224 +780,149 @@ function ActivityView({ activities, onExport }) {
 }
 
 function DiagnosticsView({
-  appVersion,
-  mountState,
-  workspace,
-  winFspReady,
-  onRunDiagnostics,
-  onCopyDiagnostics,
-  onReconnectDrill,
-  onFailureDrill,
-  running,
+  appVersion, mountState, workspace, route, failure, updatedAt, winFspReady, desktopHost,
+  onRunDiagnostics, onCopyDiagnostics, onExport, onReconnectDrill, onFailureDrill, running,
 }) {
-  const healthy = mountState === "mounted";
-  const reconnecting =
-    mountState === "reconnecting" || mountState === "connecting";
-  const idle = mountState === "unmounted";
-  const healthChecks = HEALTH_CHECKS.map((check) => {
-    if (check.name === "WinFsp" && !winFspReady) {
-      return {
-        ...check,
-        description: "未检测到 WinFsp 运行时",
-        value: "未就绪",
-        tone: "error",
-      };
-    }
-    if (!idle || check.name === "WinFsp") return check;
-    return {
-      ...check,
-      value: check.name === "工作区" ? "未挂载" : "待连接",
-    };
-  });
-
+  const result = diagnosis(mountState, winFspReady, route, failure);
+  const fault = failure && failureView(failure);
+  const [expanded, setExpanded] = useState(false);
+  const history = route?.events ?? fault?.events ?? [];
+  const visibleEvents = expanded ? history : history.slice(0, fault ? 2 : 3);
+  const mounted = mountState === "mounted";
+  const HealthIcon = result.tone === "success" ? ShieldCheck
+    : result.label === "待连接" ? Power : WarningCircle;
+  const details = [
+    ...(mounted ? [
+      [route ? "调度服务" : "服务器", (route ? workspace.scheduleAddr : workspace.address) || "--"],
+      ["访问模式", workspace.readOnly ? "只读" : "读写"],
+      ["传输加密", !workspace.tls ? "未启用 TLS" : workspace.tlsInsecure ? "TLS · 未校验证书" : "TLS"],
+    ] : []),
+    ...(route?.rows.filter(([label]) => !label.startsWith("累计")) ?? []),
+    ["WinFsp", winFspReady ? "已检测到" : "未检测到"],
+    ["应用版本", appVersion],
+  ];
   return (
-    <div className="view">
+    <div className="view view--diagnostics">
       <div className="page-header">
         <div>
           <p className="view-kicker">诊断</p>
-          <h1>系统健康</h1>
-          <p>验证连接链路、运行环境和自动恢复能力。</p>
+          <h1>连接与运行状态</h1>
         </div>
         <div className="header-actions">
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={onCopyDiagnostics}
-          >
-            <Copy size={19} />
-            复制诊断信息
+          <button type="button" className="secondary-button" onClick={onCopyDiagnostics}>
+            <Copy size={18} /> 复制信息
           </button>
-          <button
-            type="button"
-            className="primary-button primary-button--compact"
-            onClick={onRunDiagnostics}
-            disabled={running}
-          >
-            {running ? (
-              <SpinnerGap size={19} className="spin" />
-            ) : (
-              <Play size={19} weight="fill" />
-            )}
-            {running ? "检查中…" : "运行检查"}
+          <button type="button" className="secondary-button" onClick={onExport}>
+            <DownloadSimple size={18} /> 导出报告
+          </button>
+          <button type="button" className="primary-button primary-button--compact" onClick={onRunDiagnostics} disabled={running}>
+            {running ? <SpinnerGap size={18} className="spin" /> : <ArrowClockwise size={18} />}
+            {running ? "刷新中…" : "刷新状态"}
           </button>
         </div>
       </div>
 
-      <section
-        className={`health-summary ${
-          mountState === "error" || !winFspReady
-            ? "health-summary--error"
-            : reconnecting || idle
-              ? "health-summary--pending"
-              : ""
-        }`}
-      >
-        <div className="health-summary__icon">
-          {mountState === "error" || !winFspReady ? (
-            <WarningCircle size={32} weight="fill" />
-          ) : reconnecting ? (
-            <SpinnerGap size={32} className="spin" />
-          ) : idle ? (
-            <Power size={32} />
-          ) : (
-            <ShieldCheck size={32} weight="duotone" />
-          )}
-        </div>
+      <section className={`health-summary health-summary--${result.tone}`}>
+        <div className="health-summary__icon"><HealthIcon size={32} weight="duotone" /></div>
         <div>
-          <p>
-            {mountState === "error" || !winFspReady
-              ? "需要处理"
-              : reconnecting
-                ? "正在恢复"
-                : idle
-                  ? "工作区尚未挂载"
-                  : "所有系统运行正常"}
-          </p>
-          <span>
-            {!winFspReady
-              ? "请先安装 WinFsp 2.x，然后重新打开 Developer Mount。"
-              : mountState === "error"
-                ? "远程服务暂时不可达，自动恢复仍在运行。"
-              : reconnecting
-                ? "正在验证会话、句柄和工作区监控。"
-                : idle
-                  ? "WinFsp 已就绪；连接工作区后将显示完整运行状态。"
-                : "服务端、TLS、WinFsp 与工作区监控均已通过检查。"}
-          </span>
+          <p>{result.title}</p>
+          <span>{result.detail}</span>
         </div>
-        <StatusPill
-          tone={
-            mountState === "error" || !winFspReady
-              ? "error"
-              : reconnecting || idle
-                ? "pending"
-                : "success"
-          }
-          icon={
-            mountState === "error" || !winFspReady
-              ? WarningCircle
-              : reconnecting
-                ? SpinnerGap
-                : idle
-                  ? Power
-                  : CheckCircle
-          }
-        >
-          {mountState === "error" || !winFspReady
-            ? "异常"
-            : reconnecting
-              ? "恢复中"
-              : idle
-                ? "待连接"
-                : "健康"}
-        </StatusPill>
+        <StatusPill tone={result.tone} icon={HealthIcon}>{result.label}</StatusPill>
       </section>
 
       <div className="diagnostic-layout">
-        <section className="diagnostic-section">
-          <div className="section-heading section-heading--compact">
-            <div>
-              <p className="section-kicker">检查项</p>
-              <h2>运行环境</h2>
-            </div>
-            <span className="updated-at">更新于刚刚</span>
-          </div>
-          <div className="health-list">
-            {healthChecks.map(({ name, description, value, tone, icon: Icon }) => (
-              <div className="health-row" key={name}>
-                <span className="health-row__icon">
-                  <Icon size={21} weight="duotone" />
-                </span>
-                <div>
-                  <strong>{name}</strong>
-                  <span>{description}</span>
-                </div>
-                <StatusPill tone={tone}>{value}</StatusPill>
+        <div className="diagnostic-aside">
+          {route && (
+            <section className="diagnostic-section">
+              <div className="section-heading section-heading--compact">
+                <h2>实时传输</h2>
+                <span className="updated-at">{route.waiting ? "等待重连" : "近 4 秒平均速率"}</span>
               </div>
-            ))}
-          </div>
-        </section>
-
-        <aside className="diagnostic-aside">
+              <div className="transfer-grid">
+                {[
+                  ["上传", ArrowUp, route.upload, route.uploaded],
+                  ["下载", ArrowDown, route.download, route.downloaded],
+                ].map(([label, Icon, speed, total]) => (
+                  <div key={label}>
+                    <span><Icon size={16} weight="bold" />{label}</span>
+                    <strong>{speed}{speed !== "--" && <small>/s</small>}</strong>
+                    <span>累计 {total}</span>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
           <section className="diagnostic-section">
             <div className="section-heading section-heading--compact">
-              <div>
-                <p className="section-kicker">实时状态</p>
-                <h2>连接详情</h2>
-              </div>
+              <h2>{fault ? "最近故障" : "路径记录"}</h2>
+              {history.length > (fault ? 2 : 3) ? (
+                <button className="quiet-link" type="button" aria-expanded={expanded}
+                  aria-controls="route-history" onClick={() => setExpanded(!expanded)}>
+                  {expanded ? "收起记录" : `查看全部 ${history.length} 条`}
+                  {expanded ? <ArrowUp size={15} /> : <CaretDown size={15} />}
+                </button>
+              ) : route && <span className="updated-at">本次挂载 · {history.length} 条</span>}
             </div>
-            <dl className="detail-list">
-              <div>
-                <dt>服务器</dt>
-                <dd>{workspace?.address || "127.0.0.1:17890"}</dd>
-              </div>
-              <div>
-                <dt>会话</dt>
-                <dd>{healthy ? "active" : reconnecting ? "recovering" : "inactive"}</dd>
-              </div>
-              <div>
-                <dt>协议</dt>
-                <dd>v1 · {workspace?.tls ? "TLS" : "已认证"}</dd>
-              </div>
-              <div>
-                <dt>延迟</dt>
-                <dd>{healthy ? "24 ms" : "--"}</dd>
-              </div>
-              <div>
-                <dt>版本</dt>
-                <dd>{appVersion}</dd>
-              </div>
-            </dl>
+            <ol className="route-history" id="route-history">
+              {fault && (
+                <li>
+                  <WarningCircle size={20} className="route-alert" />
+                  <div><strong>{fault.stage} · {fault.title}</strong><span>排查代码 {fault.code}</span></div>
+                  <time dateTime={failure.at}>{clockTime(failure.at)}</time>
+                </li>
+              )}
+              {visibleEvents.map((event) => {
+                const alert = ["disconnected", "failed", "degraded"].includes(event.kind);
+                const Icon = alert ? WarningCircle : event.kind === "switched" ? ArrowClockwise : Path;
+                return (
+                  <li key={event.id}>
+                    <Icon size={20} className={alert ? "route-alert" : ""} />
+                    <div><strong>{event.title}</strong><span>{event.detail}</span></div>
+                    <time>{event.time}</time>
+                  </li>
+                );
+              })}
+              {!failure && !route?.events.length && (
+                <li className="route-history__empty">
+                  <Path size={22} />
+                  <div>
+                    <strong>{mounted && !route ? "当前为普通连接" : "暂无路径记录"}</strong>
+                    <span>通过调度服务挂载后，这里会显示建连、切换和断线记录。</span>
+                  </div>
+                </li>
+              )}
+            </ol>
           </section>
+          <p className="report-note"><ShieldCheck size={18} />报告仅含环境与连接状态，不包含地址、令牌、文件路径或原始日志。</p>
+          {!desktopHost && (
+            <section className="recovery-panel">
+              <div className="recovery-panel__heading">
+                <ArrowClockwise size={24} />
+                <div><strong>恢复演练</strong><span>仅在浏览器预览中可用。</span></div>
+              </div>
+              <div className="recovery-panel__actions">
+                <button type="button" className="secondary-button" onClick={onReconnectDrill} disabled={mountState === "reconnecting"}>
+                  <ArrowClockwise size={18} /> 模拟重连
+                </button>
+                <button type="button" className="danger-button" onClick={onFailureDrill}>
+                  <WarningCircle size={18} /> 模拟故障
+                </button>
+              </div>
+            </section>
+          )}
+        </div>
 
-          <section className="recovery-panel">
-            <div className="recovery-panel__heading">
-              <ArrowClockwise size={24} />
-              <div>
-                <strong>恢复演练</strong>
-                <span>预览用户可见的重连与故障状态。</span>
-              </div>
-            </div>
-            <div className="recovery-panel__actions">
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={onReconnectDrill}
-                disabled={reconnecting}
-              >
-                <ArrowClockwise size={18} />
-                模拟重连
-              </button>
-              <button
-                type="button"
-                className="danger-button"
-                onClick={onFailureDrill}
-              >
-                <WarningCircle size={18} />
-                模拟故障
-              </button>
-            </div>
-          </section>
+        <aside className="diagnostic-section">
+          <div className="section-heading section-heading--compact">
+            <h2>连接详情</h2>
+            <span className="updated-at">{!desktopHost ? "预览" : updatedAt ? `更新于 ${clockTime(updatedAt)}` : "等待状态"}</span>
+          </div>
+          <dl className="detail-list">
+            {details.map(([label, value]) => (
+              <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
+            ))}
+          </dl>
         </aside>
       </div>
     </div>
@@ -1077,9 +980,8 @@ function SettingsView({
               className={section === id ? "is-active" : ""}
               onClick={() => setSection(id)}
             >
-              <Icon size={19} />
+              <Icon size={18} weight={section === id ? "duotone" : "regular"} />
               {label}
-              <ArrowRight size={16} />
             </button>
           ))}
         </nav>
@@ -1112,12 +1014,9 @@ function SettingsView({
               </SettingRow>
               <SettingRow
                 title="界面主题"
-                description="当前设计针对深色 Windows 环境进行了优化。"
+                description="深色界面，适合长时间对着编辑器。"
               >
-                <select className="compact-select" defaultValue="dark">
-                  <option value="dark">深色</option>
-                  <option value="system">跟随系统</option>
-                </select>
+                <span className="setting-value">深色</span>
               </SettingRow>
             </>
           )}
@@ -1149,26 +1048,16 @@ function SettingsView({
                 />
               </SettingRow>
               <SettingRow
-                title="首选盘符"
-                description="新工作区默认使用的 Windows 盘符。"
+                title="默认盘符"
+                description="添加工作区时的起始盘符，可在向导里改成 M:、R: 或 W:。"
               >
-                <select className="compact-select" defaultValue="V">
-                  {["V", "M", "R", "W"].map((letter) => (
-                    <option value={letter} key={letter}>
-                      {letter}:
-                    </option>
-                  ))}
-                </select>
+                <span className="setting-value">V:</span>
               </SettingRow>
               <SettingRow
                 title="请求超时"
-                description="远程操作在显示错误前等待的时间。"
+                description="每次远程操作最多等待 10 秒。"
               >
-                <select className="compact-select" defaultValue="15">
-                  <option value="10">10 秒</option>
-                  <option value="15">15 秒</option>
-                  <option value="30">30 秒</option>
-                </select>
+                <span className="setting-value">10 秒</span>
               </SettingRow>
             </>
           )}
@@ -1749,7 +1638,12 @@ export function App() {
   const fallbackVersion = import.meta.env.VITE_APP_VERSION || "0.9.0";
   const [activeView, setActiveView] = useState("workspace");
   const [mountState, setMountState] = useState("mounted");
-  const [activities, setActivities] = useState(ACTIVITY_SEED);
+  const [activities, setActivities] = useState(() => desktop.isDesktopHost() ? [] : ACTIVITY_SEED);
+  const [route, setRoute] = useState(null);
+  const [failure, setFailure] = useState(null);
+  const [updatedAt, setUpdatedAt] = useState(null);
+  const previousRoute = useRef(null);
+  const nextActivity = useRef(0);
   const [settings, setSettings] = useState(INITIAL_SETTINGS);
   const [workspaceConfig, setWorkspaceConfig] = useState(DEFAULT_WORKSPACE);
   const [desktopHost, setDesktopHost] = useState(false);
@@ -1761,6 +1655,24 @@ export function App() {
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
   const mainContent = useRef(null);
+
+  function updateRoute(status) {
+    const next = status?.state === "mounted" ? routeView(status.route) : null;
+    const events = newRouteEvents(previousRoute.current, next);
+    if (events.length) {
+      setActivities((current) => [
+        ...events.map((event) => ({
+          ...event, type: "connection",
+          icon: event.kind === "switched" ? ArrowClockwise : event.kind === "selected" ? Path : WarningCircle,
+        })),
+        ...current,
+      ].slice(0, 240));
+    }
+    previousRoute.current = next;
+    setFailure(status?.failure ?? null);
+    if (status) setUpdatedAt(Date.now());
+    setRoute(next);
+  }
 
   useEffect(
     () => () => {
@@ -1787,6 +1699,7 @@ export function App() {
         if (!active || !state) return;
         if (state.version) setAppVersion(state.version);
         setMountState(uiMountState(state.status?.state));
+        updateRoute(state.status);
         setWinFspReady(state.status?.winFspReady !== false);
         setSettings((current) => ({
           ...current,
@@ -1807,14 +1720,21 @@ export function App() {
           showToast(desktop.errorMessage(error), "error");
         }
       }
+      if (!active) return;
+      let polling = false;
       pollTimer = window.setInterval(async () => {
+        if (polling) return;
+        polling = true;
         try {
           const status = await desktop.status();
           if (!active || !status) return;
           setMountState(uiMountState(status.state));
+          updateRoute(status);
           setWinFspReady(status.winFspReady !== false);
         } catch {
           // A transient status read must not interrupt an active mount.
+        } finally {
+          polling = false;
         }
       }, 1800);
     }
@@ -1832,20 +1752,22 @@ export function App() {
   }
 
   function addActivity(title, detail, type = "system", icon = CheckCircle) {
+    const id = `local-${++nextActivity.current}`;
     setActivities((current) => [
       {
-        id: Date.now(),
+        id,
         title,
         detail,
         type,
         icon,
         time: "刚刚",
       },
-      ...current,
+      ...current.slice(0, 239),
     ]);
   }
 
   async function performMount(config) {
+    updateRoute(null);
     setMountState("connecting");
     addActivity(
       "正在建立安全连接",
@@ -1855,6 +1777,7 @@ export function App() {
     );
     try {
       const status = await desktop.mountWorkspace(config);
+      updateRoute(status);
       setWorkspaceConfig(config);
       setMountState("mounted");
       addActivity(
@@ -1893,6 +1816,7 @@ export function App() {
   async function unmountWorkspace() {
     try {
       await desktop.unmountWorkspace();
+      updateRoute(null);
       setMountState("unmounted");
       addActivity(
         "工作区已安全卸载",
@@ -1934,28 +1858,40 @@ export function App() {
     }
   }
 
-  function runDiagnostics() {
+  async function runDiagnostics() {
     setDiagnosticRunning(true);
-    Promise.resolve(desktop.diagnostics()).then(() => {
-      setDiagnosticRunning(false);
-      addActivity("系统检查已完成", "所有检查项均正常", "system", ShieldCheck);
-      showToast("系统检查完成，未发现问题");
-    }).catch((error) => {
-      setDiagnosticRunning(false);
+    try {
+      const details = await desktop.diagnostics();
+      if (!details?.status) {
+        showToast("预览模式无法读取本机挂载状态", "info");
+        return;
+      }
+      const status = details.status;
+      const state = uiMountState(status.state);
+      setMountState(state);
+      setWinFspReady(status.winFspReady);
+      updateRoute(status);
+      const result = diagnosis(state, status.winFspReady, routeView(status.route), status.failure);
+      addActivity("已刷新诊断状态", result.title, "system", result.tone === "success" ? ShieldCheck : WarningCircle);
+      showToast(result.title, result.tone === "pending" ? "info" : result.tone);
+    } catch (error) {
       showToast(desktop.errorMessage(error), "error");
-    });
+    } finally {
+      setDiagnosticRunning(false);
+    }
   }
 
   async function copyDiagnostics() {
-    const details = await desktop.diagnostics();
-    const text = details
-      ? JSON.stringify(details, null, 2)
-      : `Developer Mount ${appVersion}\nserver=${workspaceConfig.address}\nmount=${workspaceConfig.drive}:\nstate=${mountState}`;
     try {
-      await navigator.clipboard.writeText(text);
+      const details = await desktop.diagnostics();
+      if (!details || details.schemaVersion !== 2) {
+        showToast("当前环境没有可复制的脱敏报告", "info");
+        return;
+      }
+      await navigator.clipboard.writeText(JSON.stringify(details, null, 2));
       showToast("诊断信息已复制");
-    } catch {
-      showToast("浏览器未允许访问剪贴板", "error");
+    } catch (error) {
+      showToast(desktop.errorMessage(error), "error");
     }
   }
 
@@ -1994,11 +1930,12 @@ export function App() {
 
   async function exportLogs() {
     try {
+      if (!desktop.isDesktopHost()) {
+        showToast("预览模式下不会写入本地文件", "info");
+        return;
+      }
       const path = await desktop.exportDiagnostics();
-      showToast(
-        path ? `诊断日志已导出到 ${path}` : "预览模式下不会写入本地文件",
-        "info",
-      );
+      if (path) showToast(`诊断报告已导出到 ${path}`, "info");
     } catch (error) {
       showToast(desktop.errorMessage(error), "error");
     }
@@ -2017,11 +1954,14 @@ export function App() {
     }
   }
 
+  const currentRoute = mountState === "mounted" ? route : null;
+  const connectionState = currentRoute?.waiting ? "reconnecting" : mountState;
   const view = {
     workspace: (
       <WorkspaceView
         mountState={mountState}
         workspace={workspaceConfig}
+        route={currentRoute}
         activities={activities}
         winFspReady={winFspReady}
         onMount={mountWorkspace}
@@ -2030,14 +1970,21 @@ export function App() {
         onOpenWinFsp={desktop.openWinFspWebsite}
         onAddWorkspace={() => openWizard(0)}
         onEditConnection={() => openWizard(0)}
+        onOpenActivity={() => setActiveView("activity")}
+        onOpenDiagnostics={() => setActiveView("diagnostics")}
       />
     ),
     activity: <ActivityView activities={activities} onExport={exportLogs} />,
     diagnostics: (
       <DiagnosticsView
+        failure={failure}
+        updatedAt={updatedAt}
+        desktopHost={desktopHost}
+        onExport={exportLogs}
         appVersion={appVersion}
         mountState={mountState}
         workspace={workspaceConfig}
+        route={currentRoute}
         winFspReady={winFspReady}
         onRunDiagnostics={runDiagnostics}
         onCopyDiagnostics={copyDiagnostics}
@@ -2060,14 +2007,14 @@ export function App() {
   }[activeView];
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell app-shell--${mountState}`}>
       <Rail
         activeView={activeView}
         onNavigate={setActiveView}
-        mountState={mountState}
+        mountState={connectionState}
       />
       <div className="app-surface">
-        <TitleBar activeView={activeView} mountState={mountState} />
+        <TitleBar mountState={connectionState} />
         <main className="main-content" ref={mainContent}>
           {view}
         </main>

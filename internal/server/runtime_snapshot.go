@@ -69,7 +69,7 @@ func (m *SessionManager) RuntimeSnapshot(now time.Time) SessionRuntimeSnapshot {
 	defer m.mu.RUnlock()
 	out := SessionRuntimeSnapshot{Total: len(m.sessions), Locks: m.mu.Snapshot()}
 	for _, s := range m.sessions {
-		if s.State == "active" && !now.After(s.ExpiresAt) {
+		if s.activeAt(now) {
 			out.Active++
 		} else {
 			out.Expired++

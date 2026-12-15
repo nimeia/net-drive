@@ -75,7 +75,8 @@ func (s *Server) SnapshotStatus(now time.Time) ServerStatus {
 		},
 	}
 	if s.SessionManager != nil {
-		status.Runtime.Sessions, status.Runtime.ActiveSessions = s.SessionManager.Counts()
+		sessions := s.SessionManager.RuntimeSnapshot(now)
+		status.Runtime.Sessions, status.Runtime.ActiveSessions = sessions.Total, sessions.Active
 	}
 	if s.Backend != nil {
 		status.RootPath = s.Backend.rootPath

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"time"
 
@@ -21,7 +22,8 @@ type RecoveryReport struct {
 }
 
 type MaintenanceOptions struct {
-	AuthToken   string
+	AuthToken string
+	// RetryDelay is the initial wait after an unsuccessful recovery attempt.
 	RetryDelay  time.Duration
 	OnRecovered func(RecoveryReport) error
 }
@@ -84,40 +86,47 @@ func (c *Client) reconnectAndRecover(ctx context.Context, token string, retryDel
 	c.stateMu.RLock()
 	lease := c.state.LeaseSeconds
 	c.stateMu.RUnlock()
+	delay := retryDelay
+	maxDelay := min(5*time.Second, c.heartbeatInterval())
 	for ctx.Err() == nil {
 		next := New(c.Addr)
 		next.Dial, next.TLSConfig = c.Dial, c.TLSConfig
 		next.DialTimeout, next.RequestTimeout = c.DialTimeout, c.RequestTimeout
 		next.RootNodeID = c.RootNodeID
 		next.nextReqID.Store(c.nextReqID.Load())
-		if err := next.Connect(); err != nil {
-			if !waitForRetry(ctx, retryDelay) {
-				break
+		if err := next.connectContext(ctx); err == nil {
+			// Close only this private socket on cancellation. Client.Close
+			// would block behind the in-flight request's lock.
+			conn := next.Conn
+			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+			report, err := next.restoreSession(token, lease, snapshot)
+			if stop() && ctx.Err() == nil && err == nil {
+				c.reqMu.Lock()
+				c.stateMu.Lock()
+				c.state, c.SessionID = next.state, next.SessionID
+				c.nextReqID.Store(next.nextReqID.Load())
+				c.Conn, c.binaryData = next.Conn, next.binaryData
+				c.stateMu.Unlock()
+				c.reqMu.Unlock()
+				return report, nil
 			}
-			continue
-		}
-		report, err := next.restoreSession(token, lease, snapshot)
-		if err != nil || ctx.Err() != nil {
 			_ = next.Close()
-			if ctx.Err() != nil {
-				break
-			}
-			if !isTransientClientError(err) {
+			if ctx.Err() == nil && !isTransientClientError(err) {
 				return RecoveryReport{}, err
 			}
-			if !waitForRetry(ctx, retryDelay) {
-				break
-			}
-			continue
 		}
-		c.reqMu.Lock()
-		c.stateMu.Lock()
-		c.state, c.SessionID = next.state, next.SessionID
-		c.nextReqID.Store(next.nextReqID.Load())
-		c.Conn, c.binaryData = next.Conn, next.binaryData
-		c.stateMu.Unlock()
-		c.reqMu.Unlock()
-		return report, nil
+		// Keep the first retry fast. Stagger later attempts from mounts
+		// sharing a failed link without shortening a caller's initial wait.
+		wait := delay
+		if delay > retryDelay {
+			wait = max(retryDelay, delay-time.Duration(rand.Int64N(int64(delay/4)+1)))
+		}
+		if !waitForRetry(ctx, wait) {
+			break
+		}
+		if delay < maxDelay {
+			delay = min(2*delay, maxDelay)
+		}
 	}
 	return RecoveryReport{}, nil
 }
@@ -191,6 +200,8 @@ func isTransientClientError(err error) bool {
 	return errors.As(err, &netErr) ||
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, io.ErrShortWrite) ||
 		errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, ErrNotConnected)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"sync/atomic"
@@ -115,29 +116,13 @@ func main() {
 		if *relayCredential == srv.AuthToken {
 			log.Fatal("relay credential must not equal the mount token")
 		}
-		sched := *scheduleAddr
-		id := *workspaceID
-		cred := *relayCredential
+		registrationCtx, stopRegistration := context.WithCancel(context.Background())
+		defer stopRegistration()
 		srv.OnServe = func(addr string) {
-			go func() {
-				for {
-					endpoint, err := schedule.ServeWorkspace(context.Background(), schedule.JoinConfig{
-						SchedAddr:   sched,
-						WorkspaceID: id,
-						Credential:  cred,
-						BridgeAddr:  addr,
-					})
-					if err != nil {
-						log.Printf("workspace registration failed: %v", err)
-						time.Sleep(time.Second)
-						continue
-					}
-					log.Printf("workspace %s registered with %s", id, sched)
-					<-endpoint.Done()
-					log.Printf("workspace registration ended")
-					time.Sleep(time.Second)
-				}
-			}()
+			go maintainRegistration(registrationCtx, schedule.JoinConfig{
+				SchedAddr: *scheduleAddr, WorkspaceID: *workspaceID,
+				Credential: *relayCredential, BridgeAddr: addr,
+			})
 		}
 	}
 	if useTUI {
@@ -183,5 +168,35 @@ func main() {
 	}
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
+	}
+}
+
+// Retry a short interruption promptly. Spread retries after an outage so
+// workspaces do not all reconnect to a restarted scheduler at the same time.
+func maintainRegistration(ctx context.Context, cfg schedule.JoinConfig) {
+	const initial = 500 * time.Millisecond
+	delay := initial
+	for ctx.Err() == nil {
+		endpoint, err := schedule.ServeWorkspace(ctx, cfg)
+		if err == nil {
+			log.Printf("workspace %s registered with %s", cfg.WorkspaceID, cfg.SchedAddr)
+			started := time.Now()
+			<-endpoint.Done()
+			if ctx.Err() != nil {
+				return
+			}
+			if time.Since(started) >= 10*time.Second {
+				delay = initial
+			}
+			log.Printf("workspace registration ended")
+		} else if ctx.Err() == nil {
+			log.Printf("workspace registration failed: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay/2 + rand.N(delay/2)):
+		}
+		delay = min(delay*2, 10*time.Second)
 	}
 }

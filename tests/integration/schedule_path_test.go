@@ -1,6 +1,55 @@
 package integration
 
-import "testing"
+import (
+	"bytes"
+	"fmt"
+	"testing"
+)
+
+func TestScheduledConcurrentUDPFileTransfers(t *testing.T) {
+	srvAddr, tlsConfig := startTLSWorkspace(t)
+	svc, schedAddr := startScheduler(t)
+	registerWorkspace(t, schedAddr, "udp-files", srvAddr, []string{}, nil)
+	ep := openClientEndpoint(t, schedAddr, "udp-files", nil, nil, svc)
+
+	const clients = 4
+	t.Run("sessions", func(t *testing.T) {
+		for i := range clients {
+			name := fmt.Sprintf("client-%d", i)
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				cli, _ := exchangeSession(t, ep.Addr, tlsConfig.Clone(), name)
+				defer cli.Close()
+				file, err := cli.Create(cli.RootNodeID, name+".bin", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cli.CloseHandle(file.HandleID)
+				// Exceed the per-stream receive limit and exercise a short tail.
+				data := make([]byte, (512<<10)+i+1)
+				for j := range data {
+					data[j] = byte(j + j/997 + 23*i)
+				}
+				if _, err := cli.Write(file.HandleID, 0, data); err != nil {
+					t.Fatal(err)
+				}
+				read, err := cli.Read(file.HandleID, 0, uint32(len(data)))
+				if err != nil || !bytes.Equal(read.Data, data) {
+					t.Fatalf("read %d bytes, want matching %d bytes: %v", len(read.Data), len(data), err)
+				}
+			})
+		}
+	})
+	snapshot := svc.Snapshot()
+	if len(snapshot.Sessions) != clients || snapshot.RelayBytes != 0 {
+		t.Fatalf("got %d sessions and %d relay bytes", len(snapshot.Sessions), snapshot.RelayBytes)
+	}
+	for _, session := range snapshot.Sessions {
+		if session.Via != "udp" {
+			t.Fatalf("expected UDP, got %s", session.Via)
+		}
+	}
+}
 
 func TestDirectOrRelay(t *testing.T) {
 	t.Run("tcp candidate", func(t *testing.T) {

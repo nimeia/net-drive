@@ -1,6 +1,7 @@
 package clientcore
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -77,13 +78,20 @@ func New(addr string) *Client {
 }
 
 func (c *Client) Connect() error {
+	return c.connectContext(context.Background())
+}
+
+func (c *Client) connectContext(ctx context.Context) error {
 	c.reqMu.Lock()
 	defer c.reqMu.Unlock()
 	if c.Conn != nil {
 		return fmt.Errorf("client is already connected")
 	}
-	dial := c.Dial
-	if dial == nil {
+	var conn net.Conn
+	var err error
+	if c.Dial != nil {
+		conn, err = c.Dial("tcp", c.Addr)
+	} else {
 		timeout := c.DialTimeout
 		if timeout <= 0 {
 			timeout = defaultDialTimeout
@@ -91,13 +99,17 @@ func (c *Client) Connect() error {
 		dialer := net.Dialer{Timeout: timeout}
 		if c.TLSConfig != nil {
 			tlsDialer := tls.Dialer{NetDialer: &dialer, Config: c.TLSConfig.Clone()}
-			dial = tlsDialer.Dial
+			conn, err = tlsDialer.DialContext(ctx, "tcp", c.Addr)
 		} else {
-			dial = dialer.Dial
+			conn, err = dialer.DialContext(ctx, "tcp", c.Addr)
 		}
 	}
-	conn, err := dial("tcp", c.Addr)
 	if err != nil {
+		return err
+	}
+	// A custom Dial has no context parameter and can finish after unmount.
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
 		return err
 	}
 	c.Conn = conn

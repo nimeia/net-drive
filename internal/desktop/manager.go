@@ -3,6 +3,7 @@ package desktop
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -12,12 +13,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"developer-mount/internal/buildinfo"
 	"developer-mount/internal/clientcore"
 	"developer-mount/internal/schedule"
 )
@@ -26,6 +26,7 @@ const (
 	defaultAddress = "127.0.0.1:17890"
 	defaultDrive   = "V"
 	maxLogLines    = 240
+	checkLifetime  = 30 * time.Second
 )
 
 var (
@@ -65,15 +66,18 @@ type CheckResult struct {
 	TLSVersion      string `json:"tlsVersion"`
 	LatencyMS       int64  `json:"latencyMs"`
 	Message         string `json:"message"`
+	failure         *ConnectionFailure
 }
 
 type MountStatus struct {
-	State       string          `json:"state"`
-	Workspace   WorkspaceConfig `json:"workspace"`
-	StartedAt   string          `json:"startedAt,omitempty"`
-	LastError   string          `json:"lastError,omitempty"`
-	WinFspReady bool            `json:"winFspReady"`
-	Logs        []string        `json:"logs,omitempty"`
+	State       string                 `json:"state"`
+	Workspace   WorkspaceConfig        `json:"workspace"`
+	Route       *schedule.RouteQuality `json:"route,omitempty"`
+	Failure     *ConnectionFailure     `json:"failure,omitempty"`
+	StartedAt   string                 `json:"startedAt,omitempty"`
+	LastError   string                 `json:"lastError,omitempty"`
+	WinFspReady bool                   `json:"winFspReady"`
+	Logs        []string               `json:"logs,omitempty"`
 }
 
 type Preferences struct {
@@ -87,17 +91,6 @@ type Preferences struct {
 	ReadOnly       bool `json:"readOnly"`
 }
 
-type Diagnostics struct {
-	Version     string      `json:"version"`
-	Status      MountStatus `json:"status"`
-	WinFspPath  string      `json:"winFspPath,omitempty"`
-	MountBinary string      `json:"mountBinary,omitempty"`
-	GoVersion   string      `json:"goVersion"`
-	OS          string      `json:"os"`
-	Arch        string      `json:"arch"`
-	CheckedAt   string      `json:"checkedAt"`
-}
-
 type Manager struct {
 	mu              sync.Mutex
 	mountBinary     string
@@ -109,12 +102,48 @@ type Manager struct {
 	workspace       WorkspaceConfig
 	startedAt       time.Time
 	lastError       string
+	failure         *ConnectionFailure
+	attempt         uint64
 	logs            []string
 	sensitiveValues []string
 	preferences     Preferences
 	preferencePath  string
 	tunnel          *schedule.Endpoint
+	checked         *scheduledCheck
 	extraEnv        []string
+}
+
+// Only the next mount may skip a duplicate wizard check. Never retain the
+// token, a live endpoint or a scheduler ticket for this purpose.
+type scheduledCheck struct {
+	key     [sha256.Size]byte
+	expires time.Time
+}
+
+func checkKey(config WorkspaceConfig) ([sha256.Size]byte, bool) {
+	// The wizard chooses these local options after checking the connection.
+	config.Drive, config.ReadOnly = "", false
+	data, err := json.Marshal(config)
+	if err != nil {
+		return [sha256.Size]byte{}, false
+	}
+	if config.TLS && config.TLSCA != "" {
+		// Replacing the trust bundle at the same path changes the check.
+		ca, err := os.ReadFile(config.TLSCA)
+		if err != nil {
+			return [sha256.Size]byte{}, false
+		}
+		data = append(data, ca...)
+	}
+	return sha256.Sum256(data), true
+}
+
+func (c *scheduledCheck) matches(config WorkspaceConfig) bool {
+	if c == nil || !usesSchedule(config) || !time.Now().Before(c.expires) {
+		return false
+	}
+	key, ok := checkKey(config)
+	return ok && key == c.key
 }
 
 func NewManager(mountBinary string) *Manager {
@@ -202,32 +231,60 @@ func (m *Manager) SavePreferences(preferences Preferences) error {
 
 func (m *Manager) Check(config WorkspaceConfig) (CheckResult, error) {
 	config = normalizeWorkspace(config)
+	m.mu.Lock()
+	m.attempt++
+	attempt := m.attempt
+	m.checked = nil
+	m.mu.Unlock()
+
+	var passed *scheduledCheck
+	result, err := checkLocal(config)
+	if err == nil {
+		var key [sha256.Size]byte
+		var cacheable bool
+		if usesSchedule(config) {
+			key, cacheable = checkKey(config)
+		}
+		result, err = m.checkRemote(config, result)
+		if err == nil && cacheable {
+			passed = &scheduledCheck{key: key, expires: time.Now().Add(checkLifetime)}
+		}
+	}
+	m.finishCheck(attempt, result.failure, passed)
+	return result, err
+}
+
+func checkLocal(config WorkspaceConfig) (CheckResult, error) {
 	result := CheckResult{
 		WinFspReady:    lookupWinFsp() != "",
 		DriveAvailable: lookupDriveFree(config.Drive),
 	}
 	if err := validateWorkspace(config); err != nil {
-		result.Message = err.Error()
-		return result, err
+		return result.failed("local", "invalid_config", err)
 	}
 	if !result.WinFspReady {
-		err := errors.New("未检测到 WinFsp，请先安装 WinFsp 2.x")
-		result.Message = err.Error()
-		return result, err
+		return result.failed("local", "winfsp_missing", errors.New("未检测到 WinFsp，请先安装 WinFsp 2.x"))
 	}
 	if !result.DriveAvailable {
-		err := fmt.Errorf("盘符 %s: 已被占用", config.Drive)
-		result.Message = err.Error()
-		return result, err
+		return result.failed("local", "drive_busy", fmt.Errorf("盘符 %s: 已被占用", config.Drive))
 	}
+	return result, nil
+}
 
+func (m *Manager) checkRemote(config WorkspaceConfig, result CheckResult) (out CheckResult, checkErr error) {
 	dialAddr, endpoint, err := m.openScheduledEndpoint(config)
 	if err != nil {
-		result.Message = err.Error()
-		return result, err
+		return result.failed("schedule", schedule.FailureReason(err), err)
 	}
 	if endpoint != nil {
-		defer endpoint.Close()
+		defer func() {
+			// A TLS or authentication failure can follow successful routing.
+			// Keep only its events, never the check's endpoint or credentials.
+			if out.failure != nil {
+				out.failure.History = endpoint.Quality().History
+			}
+			_ = endpoint.Close()
+		}()
 	}
 
 	client := clientcore.New(dialAddr)
@@ -236,8 +293,7 @@ func (m *Manager) Check(config WorkspaceConfig) (CheckResult, error) {
 	if config.TLS {
 		tlsConfig, err := clientcore.LoadTLSConfig(config.TLSCA, tlsServerName(config), config.TLSInsecure)
 		if err != nil {
-			result.Message = err.Error()
-			return result, err
+			return result.failed("tls", "tls_config", err)
 		}
 		client.TLSConfig = tlsConfig
 	}
@@ -245,17 +301,18 @@ func (m *Manager) Check(config WorkspaceConfig) (CheckResult, error) {
 	started := time.Now()
 	if err := client.Connect(); err != nil {
 		err = fmt.Errorf("连接服务器失败: %w", err)
-		result.Message = err.Error()
-		return result, err
+		var op *net.OpError
+		if config.TLS && !(errors.As(err, &op) && op.Op == "dial") {
+			return result.failed("tls", "tls_failed", err)
+		}
+		return result.failed("connect", "server_unreachable", err)
 	}
 	result.ServerReachable = true
 	defer client.Close()
 
 	hello, err := client.Hello()
 	if err != nil {
-		err = fmt.Errorf("协议握手失败: %w", err)
-		result.Message = err.Error()
-		return result, err
+		return result.failed("protocol", "handshake_failed", fmt.Errorf("协议握手失败: %w", err))
 	}
 	result.ServerName = hello.ServerName
 	result.ServerVersion = hello.ServerVersion
@@ -263,9 +320,10 @@ func (m *Manager) Check(config WorkspaceConfig) (CheckResult, error) {
 
 	auth, err := client.Auth(config.Token)
 	if err != nil {
-		err = fmt.Errorf("身份验证失败: %w", err)
-		result.Message = err.Error()
-		return result, err
+		return result.failed("auth", "auth_failed", fmt.Errorf("身份验证失败: %w", err))
+	}
+	if !auth.Authenticated {
+		return result.failed("auth", "auth_failed", errors.New("身份验证失败"))
 	}
 	result.Authenticated = auth.Authenticated
 	instanceID := config.ClientInstanceID
@@ -273,19 +331,13 @@ func (m *Manager) Check(config WorkspaceConfig) (CheckResult, error) {
 		instanceID = "developer-mount-ui-check"
 	}
 	if _, err := client.CreateSession(instanceID, 30); err != nil {
-		err = fmt.Errorf("创建会话失败: %w", err)
-		result.Message = err.Error()
-		return result, err
+		return result.failed("session", "session_failed", fmt.Errorf("创建会话失败: %w", err))
 	}
 	if _, err := client.Heartbeat(); err != nil {
-		err = fmt.Errorf("会话检查失败: %w", err)
-		result.Message = err.Error()
-		return result, err
+		return result.failed("session", "session_failed", fmt.Errorf("会话检查失败: %w", err))
 	}
 	if _, err := client.GetAttr(client.RootNodeID); err != nil {
-		err = fmt.Errorf("工作区不可用: %w", err)
-		result.Message = err.Error()
-		return result, err
+		return result.failed("workspace", "workspace_unavailable", fmt.Errorf("工作区不可用: %w", err))
 	}
 	result.WorkspaceReady = true
 	result.LatencyMS = maxInt64(1, time.Since(started).Milliseconds())
@@ -300,16 +352,32 @@ func (m *Manager) Check(config WorkspaceConfig) (CheckResult, error) {
 
 func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 	config = normalizeWorkspace(config)
-	if _, err := m.Check(config); err != nil {
-		return m.Status(), err
+	m.mu.Lock()
+	m.attempt++
+	attempt := m.attempt
+	checked := m.checked
+	m.checked = nil
+	busy := m.cmd != nil
+	m.mu.Unlock()
+	if busy {
+		return m.Status(), errors.New("已有工作区正在挂载")
+	}
+	result, err := checkLocal(config)
+	if err != nil {
+		return m.mountFailure(attempt, result.failure, err)
+	}
+	if !checked.matches(config) {
+		if result, err := m.checkRemote(config, result); err != nil {
+			return m.mountFailure(attempt, result.failure, err)
+		}
 	}
 	binary, err := m.resolveMountBinary()
 	if err != nil {
-		return m.Status(), err
+		return m.mountFailure(attempt, newFailure("mount", "mount_missing"), err)
 	}
 	dialAddr, endpoint, err := m.openScheduledEndpoint(config)
 	if err != nil {
-		return m.Status(), err
+		return m.mountFailure(attempt, newFailure("schedule", schedule.FailureReason(err)), err)
 	}
 	kept := false
 	if endpoint != nil {
@@ -335,41 +403,54 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 	stopPipe, err := command.StdinPipe()
 	if err != nil {
 		m.mu.Unlock()
-		return m.Status(), fmt.Errorf("创建卸载通知管道: %w", err)
+		return m.mountFailure(attempt, newFailure("mount", "mount_start_failed"), fmt.Errorf("创建卸载通知管道: %w", err))
 	}
 	stdout, stdoutErr := command.StdoutPipe()
 	stderr, stderrErr := command.StderrPipe()
 	if stdoutErr != nil || stderrErr != nil {
 		_ = stopPipe.Close()
 		m.mu.Unlock()
-		return m.Status(), errors.New("无法捕获挂载进程输出")
+		return m.mountFailure(attempt, newFailure("mount", "mount_start_failed"), errors.New("无法捕获挂载进程输出"))
 	}
+	m.attempt++
+	m.checked = nil
+	m.failure = nil
 	m.state = "connecting"
 	m.workspace = sanitizeWorkspace(config)
 	m.startedAt = time.Now()
 	m.lastError = ""
 	m.logs = nil
-	m.addSensitiveValue(config.Token)
-	m.addSensitiveValue(config.RelayCredential)
 	m.stopping = false
-	m.done = make(chan struct{})
-	done := m.done
-	m.cmd = command
+	// Redact the longer value first if one credential contains the other.
+	secrets := []string{config.Token, config.RelayCredential}
+	if len(secrets[1]) > len(secrets[0]) {
+		secrets[0], secrets[1] = secrets[1], secrets[0]
+	}
 	if err := command.Start(); err != nil {
-		m.cmd = nil
 		m.state = "error"
-		m.lastError = err.Error()
+		m.failure = newFailure("mount", "mount_start_failed")
+		m.lastError = redactSensitiveValues(err.Error(), secrets)
 		m.mu.Unlock()
 		return m.Status(), fmt.Errorf("启动挂载进程: %w", err)
 	}
+	m.sensitiveValues = secrets
+	done := make(chan struct{})
+	m.done = done
+	m.cmd = command
 	m.stopPipe = stopPipe
 	m.tunnel = endpoint
 	kept = true
 	m.mu.Unlock()
 
-	go m.captureOutput(stdout)
-	go m.captureOutput(stderr)
-	go m.waitForProcess(command, done)
+	// Drain both pipes before Wait closes them. A late line still belongs to
+	// this process and must be redacted using this mount's credentials.
+	var output sync.WaitGroup
+	output.Go(func() { m.captureOutput(stdout) })
+	output.Go(func() { m.captureOutput(stderr) })
+	go func() {
+		output.Wait()
+		m.waitForProcess(command, done)
+	}()
 
 	deadline := time.NewTimer(10 * time.Second)
 	ticker := time.NewTicker(120 * time.Millisecond)
@@ -393,6 +474,11 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 				return m.Status(), nil
 			}
 		case <-deadline.C:
+			m.mu.Lock()
+			if m.cmd == command && !m.stopping {
+				m.failure = newFailure("mount", "mount_timeout")
+			}
+			m.mu.Unlock()
 			_ = stopMountProcess(command, stopPipe, done)
 			return m.Status(), fmt.Errorf("等待 %s: 挂载超时", config.Drive)
 		}
@@ -401,6 +487,8 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 
 func (m *Manager) Unmount() (MountStatus, error) {
 	m.mu.Lock()
+	m.attempt++
+	m.checked = nil
 	command := m.cmd
 	stopPipe := m.stopPipe
 	done := m.done
@@ -460,7 +548,7 @@ func (m *Manager) Status() MountStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	logs := append([]string(nil), m.logs...)
-	return MountStatus{
+	status := MountStatus{
 		State:       m.state,
 		Workspace:   m.workspace,
 		StartedAt:   formatTime(m.startedAt),
@@ -468,19 +556,16 @@ func (m *Manager) Status() MountStatus {
 		WinFspReady: lookupWinFsp() != "",
 		Logs:        logs,
 	}
-}
-
-func (m *Manager) Diagnostics() Diagnostics {
-	return Diagnostics{
-		Version:     buildinfo.Version,
-		Status:      m.Status(),
-		WinFspPath:  lookupWinFsp(),
-		MountBinary: m.mountBinaryPath(),
-		GoVersion:   runtime.Version(),
-		OS:          runtime.GOOS,
-		Arch:        runtime.GOARCH,
-		CheckedAt:   time.Now().Format(time.RFC3339),
+	if m.failure != nil {
+		failure := *m.failure
+		failure.History = slices.Clone(failure.History)
+		status.Failure = &failure
 	}
+	if m.tunnel != nil {
+		quality := m.tunnel.Quality()
+		status.Route = &quality
+	}
+	return status
 }
 
 func (m *Manager) Shutdown() {
@@ -494,11 +579,20 @@ func (m *Manager) waitForProcess(command *exec.Cmd, done chan struct{}) {
 	if m.cmd == command {
 		endpoint, m.tunnel = m.tunnel, nil
 		m.cmd = nil
+		m.attempt++
+		m.sensitiveValues = nil
 		if m.stopping && (err == nil || m.stopPipe == nil) {
 			m.state = "unmounted"
 			m.lastError = ""
+			m.failure = nil
 		} else {
 			m.state = "error"
+			if m.failure == nil {
+				m.failure = newFailure("mount", "mount_exited")
+			}
+			if endpoint != nil {
+				m.failure.History = endpoint.Quality().History
+			}
 			if err != nil {
 				m.lastError = cleanProcessError(err, m.logs)
 			} else {
@@ -515,10 +609,21 @@ func (m *Manager) waitForProcess(command *exec.Cmd, done chan struct{}) {
 	close(done)
 }
 
-func (m *Manager) captureOutput(stream interface{ Read([]byte) (int, error) }) {
-	scanner := bufio.NewScanner(stream)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+func (m *Manager) captureOutput(stream io.Reader) {
+	reader := bufio.NewReaderSize(stream, bufio.MaxScanTokenSize)
+	skipping := false
+	for {
+		b, partial, err := reader.ReadLine()
+		if err != nil {
+			return
+		}
+		// Keep draining an oversized line so the child cannot block on
+		// a full pipe. Never log fragments that could split a credential.
+		if partial || skipping {
+			skipping = partial
+			continue
+		}
+		line := strings.TrimSpace(string(b))
 		if line == "" {
 			continue
 		}
@@ -530,19 +635,6 @@ func (m *Manager) captureOutput(stream interface{ Read([]byte) (int, error) }) {
 		}
 		m.mu.Unlock()
 	}
-}
-
-func (m *Manager) addSensitiveValue(value string) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return
-	}
-	for _, existing := range m.sensitiveValues {
-		if existing == value {
-			return
-		}
-	}
-	m.sensitiveValues = append(m.sensitiveValues, value)
 }
 
 func redactSensitiveValues(text string, sensitiveValues []string) string {

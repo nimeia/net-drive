@@ -18,14 +18,35 @@ type Session struct {
 	Cleaned          bool
 }
 
+func (s *Session) activeAt(now time.Time) bool {
+	return s.State == "active" && now.Before(s.ExpiresAt)
+}
+
+func (s *Session) renew(now time.Time) bool {
+	if !s.activeAt(now) {
+		s.State = "expired"
+		return false
+	}
+	// A request on another connection may already have extended the lease.
+	if next := now.Add(time.Duration(s.LeaseSeconds) * time.Second); next.After(s.ExpiresAt) {
+		s.ExpiresAt = next
+	}
+	return true
+}
+
+type sessionRecord struct {
+	Session
+	inFlight atomic.Int64
+}
+
 type SessionManager struct {
 	nextID   atomic.Uint64
 	mu       observedRWMutex
-	sessions map[uint64]Session
+	sessions map[uint64]*sessionRecord
 }
 
 func NewSessionManager() *SessionManager {
-	mgr := &SessionManager{sessions: make(map[uint64]Session)}
+	mgr := &SessionManager{sessions: make(map[uint64]*sessionRecord)}
 	mgr.nextID.Store(1000)
 	return mgr
 }
@@ -42,7 +63,7 @@ func (m *SessionManager) Create(principalID, clientInstanceID string, leaseSecon
 		ExpiresAt:        now.Add(time.Duration(leaseSeconds) * time.Second),
 		State:            "active",
 	}
-	m.sessions[id] = s
+	m.sessions[id] = &sessionRecord{Session: s}
 	return s
 }
 
@@ -73,29 +94,31 @@ func (m *SessionManager) Heartbeat(id uint64, now time.Time) (Session, bool, boo
 	if !ok {
 		return Session{}, false, false
 	}
-	if now.After(s.ExpiresAt) {
-		s.State = "expired"
-		m.sessions[id] = s
-		return s, true, false
-	}
-	s.ExpiresAt = now.Add(time.Duration(s.LeaseSeconds) * time.Second)
-	s.State = "active"
-	s.Cleaned = false
-	m.sessions[id] = s
-	return s, true, true
+	active := s.renew(now)
+	return s.Session, true, active
 }
 
 func (m *SessionManager) ValidateActive(id uint64, now time.Time) (Session, bool, bool) {
 	m.mu.RLock()
+	defer m.mu.RUnlock()
 	s, ok := m.sessions[id]
-	m.mu.RUnlock()
 	if !ok {
 		return Session{}, false, false
 	}
-	if now.After(s.ExpiresAt) || s.State != "active" {
-		return s, true, false
+	return s.Session, true, s.activeAt(now)
+}
+
+// Count accepted requests before releasing the session lock. A slow open or
+// recovery can publish resources after expiry, so cleanup must wait for them.
+func (m *SessionManager) beginRequest(id uint64, now time.Time) (*sessionRecord, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s := m.sessions[id]
+	if s == nil || !s.activeAt(now) {
+		return s, false
 	}
-	return s, true, true
+	s.inFlight.Add(1)
+	return s, true
 }
 
 func (m *SessionManager) Resume(id uint64, clientInstanceID string, now time.Time) (Session, bool, bool, bool) {
@@ -106,18 +129,10 @@ func (m *SessionManager) Resume(id uint64, clientInstanceID string, now time.Tim
 		return Session{}, false, false, false
 	}
 	if s.ClientInstanceID != clientInstanceID {
-		return s, true, false, false
+		return s.Session, true, false, false
 	}
-	if now.After(s.ExpiresAt) || s.State != "active" {
-		s.State = "expired"
-		m.sessions[id] = s
-		return s, true, false, true
-	}
-	s.ExpiresAt = now.Add(time.Duration(s.LeaseSeconds) * time.Second)
-	s.State = "active"
-	s.Cleaned = false
-	m.sessions[id] = s
-	return s, true, true, true
+	active := s.renew(now)
+	return s.Session, true, active, true
 }
 
 func (m *SessionManager) MarkExpiredForCleanup(now time.Time) []uint64 {
@@ -128,17 +143,24 @@ func (m *SessionManager) MarkExpiredForCleanup(now time.Time) []uint64 {
 		if session.State == "active" && !now.Before(session.ExpiresAt) {
 			session.State = "expired"
 		}
-		if session.State == "expired" && !session.Cleaned {
+		if session.State != "expired" || session.inFlight.Load() != 0 {
+			continue
+		}
+		if !session.Cleaned {
 			session.Cleaned = true
 			expired = append(expired, id)
 		}
-		if session.State == "expired" && now.Sub(session.ExpiresAt) > time.Hour {
+		if now.Sub(session.ExpiresAt) > time.Hour {
 			delete(m.sessions, id)
-			continue
 		}
-		m.sessions[id] = session
 	}
 	return expired
+}
+
+func (m *SessionManager) closeAll() {
+	m.mu.Lock()
+	clear(m.sessions)
+	m.mu.Unlock()
 }
 
 // SessionInfo is one session for an operator display. It has no credential.

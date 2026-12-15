@@ -25,6 +25,7 @@ func TestCloseStopsServe(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	srv.SessionManager.Create("developer", "client", 30, time.Now())
 	if err := srv.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
@@ -35,5 +36,8 @@ func TestCloseStopsServe(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Serve() did not return after Close()")
+	}
+	if total, _ := srv.SessionManager.Counts(); total != 0 {
+		t.Errorf("Serve left %d sessions after shutdown", total)
 	}
 }

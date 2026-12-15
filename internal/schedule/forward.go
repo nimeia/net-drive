@@ -22,45 +22,58 @@ func (p prefixConn) Read(b []byte) (int, error) {
 	return p.Conn.Read(b)
 }
 
-func spliceContext(ctx context.Context, left, right io.ReadWriteCloser, add func(int)) {
-	stop := context.AfterFunc(ctx, func() {
-		_ = left.Close()
-		_ = right.Close()
-	})
+// Record which side failed before closing either socket. The mount can
+// immediately reconnect as soon as its local socket receives EOF.
+func spliceContext(ctx context.Context, left, right io.ReadWriteCloser, upload, download func(int), onRightFailure func()) {
+	var once sync.Once
+	finish := func(rightFailed bool) {
+		once.Do(func() {
+			if rightFailed && onRightFailure != nil {
+				onRightFailure()
+			}
+			_ = left.Close()
+			_ = right.Close()
+		})
+	}
+	stop := context.AfterFunc(ctx, func() { finish(false) })
 	defer stop()
-	splice(left, right, add)
-}
-
-func splice(left, right io.ReadWriteCloser, add func(int)) {
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_ = copyCount(right, left, add)
-		_ = right.Close()
-	}()
-	go func() {
-		defer wg.Done()
-		_ = copyCount(left, right, add)
-		_ = left.Close()
-	}()
+	wg.Go(func() { finish(copyCount(right, left, upload)) })
+	finish(!copyCount(left, right, download))
 	wg.Wait()
 }
 
-func copyCount(dst io.Writer, src io.Reader, add func(int)) error {
-	buf := make([]byte, 32*1024)
+const relayBufferSize = 32 << 10
+
+var copyBuffers = sync.Pool{New: func() any { return new([relayBufferSize]byte) }}
+
+func copyCount(dst io.Writer, src io.Reader, add func(int)) (writeFailed bool) {
+	var buf []byte
+	if _, udp := dst.(*udpStream); udp {
+		// Write waits for its last ACK. Let a large read fill the whole
+		// congestion window instead of draining it after every 32 KiB.
+		buf = make([]byte, udpMaxWindow*udpPayload)
+	} else {
+		block := copyBuffers.Get().(*[relayBufferSize]byte)
+		buf = block[:]
+		defer func() {
+			clear(block[:])
+			copyBuffers.Put(block)
+		}()
+	}
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
+			written, writeErr := dst.Write(buf[:n])
 			if add != nil {
-				add(n)
+				add(written)
 			}
-			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
-				return writeErr
+			if writeErr != nil || written != n {
+				return true
 			}
 		}
 		if err != nil {
-			return err
+			return false
 		}
 	}
 }

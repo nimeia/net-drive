@@ -40,7 +40,13 @@ func TestRelaySplice(t *testing.T) {
 	rejectUsedTicket(t, schedAddr, second.Ticket)
 }
 
-func startTLSWorkspace(t *testing.T) (string, *tls.Config) {
+func startTLSWorkspace(t testing.TB) (string, *tls.Config) {
+	t.Helper()
+	srv, clientTLS := startTLSFileServer(t)
+	return srv.Addr, clientTLS
+}
+
+func startTLSFileServer(t testing.TB) (*server.Server, *tls.Config) {
 	t.Helper()
 	certFile, keyFile := writeTestCertificate(t)
 	serverTLS, err := server.LoadServerTLSConfig(certFile, keyFile)
@@ -62,22 +68,30 @@ func startTLSWorkspace(t *testing.T) (string, *tls.Config) {
 	if err != nil {
 		t.Fatalf("LoadTLSConfig() error = %v", err)
 	}
-	return ln.Addr().String(), clientTLS
+	return srv, clientTLS
 }
 
-func startScheduler(t *testing.T) (*schedule.Service, string) {
+func startScheduler(t testing.TB) (*schedule.Service, string) {
 	t.Helper()
+	return startSchedulerWithLimits(t, schedule.RelayLimits{})
+}
+
+func startSchedulerWithLimits(t testing.TB, limits schedule.RelayLimits) (*schedule.Service, string) {
+	t.Helper()
+	svc, err := schedule.NewServiceWithRelayLimits(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen() error = %v", err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	svc := schedule.NewService()
 	go func() { _ = svc.Serve(ln) }()
 	return svc, ln.Addr().String()
 }
 
-func registerWorkspace(t *testing.T, schedAddr, id, bridge string, tcp, udp []string) {
+func registerWorkspace(t testing.TB, schedAddr, id, bridge string, tcp, udp []string) *schedule.Endpoint {
 	t.Helper()
 	endpoint, err := schedule.ServeWorkspace(context.Background(), schedule.JoinConfig{
 		SchedAddr:    schedAddr,
@@ -91,9 +105,10 @@ func registerWorkspace(t *testing.T, schedAddr, id, bridge string, tcp, udp []st
 		t.Fatalf("ServeWorkspace() error = %v", err)
 	}
 	t.Cleanup(func() { _ = endpoint.Close() })
+	return endpoint
 }
 
-func openClientEndpoint(t *testing.T, schedAddr, id string, tcp, udp []string, meter *schedule.Service) *schedule.Endpoint {
+func openClientEndpoint(t testing.TB, schedAddr, id string, tcp, udp []string, meter *schedule.Service) *schedule.Endpoint {
 	t.Helper()
 	endpoint, err := schedule.OpenLocalEndpoint(context.Background(), schedule.JoinConfig{
 		SchedAddr:    schedAddr,
@@ -112,7 +127,7 @@ func openClientEndpoint(t *testing.T, schedAddr, id string, tcp, udp []string, m
 	return endpoint
 }
 
-func exchangeSession(t *testing.T, addr string, tlsConfig *tls.Config, instance string) (*client.Client, uint64) {
+func exchangeSession(t testing.TB, addr string, tlsConfig *tls.Config, instance string) (*client.Client, uint64) {
 	t.Helper()
 	cli := client.New(addr)
 	cli.TLSConfig = tlsConfig

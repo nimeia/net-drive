@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as desktop from "./desktop";
-import { clockTime, diagnosis, failureView, newRouteEvents, routeView } from "./route";
+import { clockTime, diagnosis, failureView, newRouteEvents, newWritebackEvents, routeView, writebackSummary } from "./route";
 import {
   ArrowClockwise,
   ArrowDown,
@@ -108,6 +108,10 @@ const INITIAL_SETTINGS = {
   watchWorkspace: true,
   auditLog: true,
   readOnly: false,
+  networkVolume: false,
+  rememberToken: false,
+  extraIgnoreDirs: [],
+  writebackBytesPerSecond: 0,
 };
 
 const DEFAULT_WORKSPACE = {
@@ -121,6 +125,7 @@ const DEFAULT_WORKSPACE = {
   tlsInsecure: false,
   drive: "V",
   readOnly: false,
+  networkVolume: false,
   scheduleAddr: "",
   workspaceId: "",
   relayCredential: "",
@@ -706,7 +711,7 @@ function ActivityView({ activities, onExport }) {
         <div>
           <p className="view-kicker">活动</p>
           <h1>运行记录</h1>
-          <p>连接、挂载、安全与恢复事件会集中显示在这里。</p>
+          <p>连接、挂载、保存同步与恢复事件会集中显示在这里。</p>
         </div>
         <button type="button" className="secondary-button" onClick={onExport}>
           <DownloadSimple size={19} />
@@ -734,6 +739,7 @@ function ActivityView({ activities, onExport }) {
             ["all", "全部"],
             ["success", "挂载"],
             ["connection", "连接"],
+            ["sync", "同步"],
             ["security", "安全"],
             ["system", "系统"],
           ].map(([id, label]) => (
@@ -780,7 +786,8 @@ function ActivityView({ activities, onExport }) {
 }
 
 function DiagnosticsView({
-  appVersion, mountState, workspace, route, failure, updatedAt, winFspReady, desktopHost,
+  appVersion, mountState, workspace, route, failure, updatedAt, winFspReady, desktopHost, writeback,
+  protocolRttMs, remoteGit,
   onRunDiagnostics, onCopyDiagnostics, onExport, onReconnectDrill, onFailureDrill, running,
 }) {
   const result = diagnosis(mountState, winFspReady, route, failure);
@@ -795,7 +802,11 @@ function DiagnosticsView({
     ...(mounted ? [
       [route ? "调度服务" : "服务器", (route ? workspace.scheduleAddr : workspace.address) || "--"],
       ["访问模式", workspace.readOnly ? "只读" : "读写"],
+      ["卷类型", workspace.networkVolume ? "网络卷" : "本地磁盘"],
       ["传输加密", !workspace.tls ? "未启用 TLS" : workspace.tlsInsecure ? "TLS · 未校验证书" : "TLS"],
+      ...(writebackSummary(writeback) ? [["上传队列", writebackSummary(writeback)]] : []),
+      ...(protocolRttMs ? [["协议 RTT", `${protocolRttMs} ms`]] : []),
+      ...(remoteGit?.present ? [["远端 Git", `${remoteGit.branch || "detached"} · ${(remoteGit.head || "").slice(0, 8) || "unknown"}（只读诊断，Git 在本机运行）`]] : []),
     ] : []),
     ...(route?.rows.filter(([label]) => !label.startsWith("累计")) ?? []),
     ["WinFsp", winFspReady ? "已检测到" : "未检测到"],
@@ -941,8 +952,63 @@ function SettingRow({ title, description, children }) {
   );
 }
 
+function IgnoreDirEditor({ inferred, extras, onChange }) {
+  const [draft, setDraft] = useState("");
+  const inferredList = inferred ?? [];
+  const extraList = extras ?? [];
+  function addDir() {
+    const name = draft.trim().replace(/^[/\\]+|[/\\]+$/g, "");
+    if (!name || name === "." || name === ".." || /[/\\]/.test(name)) {
+      setDraft("");
+      return;
+    }
+    if (inferredList.includes(name) || extraList.includes(name)) {
+      setDraft("");
+      return;
+    }
+    onChange([...extraList, name]);
+    setDraft("");
+  }
+  return (
+    <div className="ignore-editor">
+      <div className="ignore-chips">
+        {inferredList.map((name) => (
+          <span key={`inf-${name}`} className="ignore-chip ignore-chip--inferred">{name}</span>
+        ))}
+        {extraList.map((name) => (
+          <span key={`ex-${name}`} className="ignore-chip ignore-chip--extra">
+            {name}
+            <button type="button" aria-label={`移除 ${name}`} onClick={() => onChange(extraList.filter((item) => item !== name))}>
+              <X size={12} weight="bold" />
+            </button>
+          </span>
+        ))}
+      </div>
+      <div className="ignore-add">
+        <input
+          className="ignore-add__input"
+          value={draft}
+          placeholder="vendor"
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              addDir();
+            }
+          }}
+        />
+        <button type="button" className="secondary-button" onClick={addDir}>
+          <Plus size={16} />
+          添加忽略
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function SettingsView({
   settings,
+  workspaceProfile,
   onSettingChange,
   onSave,
   onOpenConfig,
@@ -1037,9 +1103,35 @@ function SettingsView({
                   onChange={(value) => onSettingChange("autoReconnect", value)}
                 />
               </SettingRow>
+              <div className="setting-block">
+                <div>
+                  <strong>忽略目录</strong>
+                  <span>推断结果来自工作区 profile 与 .gitignore。热目录不会被覆盖。可手动追加忽略，下次挂载时发给服务端。</span>
+                </div>
+                <IgnoreDirEditor
+                  inferred={workspaceProfile?.ignore_dirs ?? workspaceProfile?.ignoreDirs ?? []}
+                  extras={settings.extraIgnoreDirs ?? []}
+                  onChange={(value) => onSettingChange("extraIgnoreDirs", value)}
+                />
+              </div>
+              <SettingRow
+                title="写回带宽上限"
+                description="后台上传共享链路限速。保存仍立刻返回，队列按此速度刷到远端。"
+              >
+                <select
+                  className="setting-select"
+                  value={String(settings.writebackBytesPerSecond ?? 0)}
+                  onChange={(event) => onSettingChange("writebackBytesPerSecond", Number(event.target.value))}
+                >
+                  <option value="0">不限制</option>
+                  <option value={String(512 * 1024)}>512 KB/s</option>
+                  <option value={String(2 * 1024 * 1024)}>2 MB/s</option>
+                  <option value={String(8 * 1024 * 1024)}>8 MB/s</option>
+                </select>
+              </SettingRow>
               <SettingRow
                 title="工作区监控"
-                description="检测远端目录变更并刷新挂载缓存。"
+                description="检测远端目录变更并刷新挂载缓存。溢出时诊断页显示监视降级并重建。"
               >
                 <Toggle
                   label="工作区监控"
@@ -1052,6 +1144,16 @@ function SettingsView({
                 description="添加工作区时的起始盘符，可在向导里改成 M:、R: 或 W:。"
               >
                 <span className="setting-value">V:</span>
+              </SettingRow>
+              <SettingRow
+                title="作为网络卷挂载"
+                description="以 UNC/MUP 网络卷呈现，给需要共享路径的场景。默认是本地磁盘，Git 和拒绝网络路径的编辑器可以从盘符直接写入。"
+              >
+                <Toggle
+                  label="作为网络卷挂载"
+                  checked={settings.networkVolume}
+                  onChange={(value) => onSettingChange("networkVolume", value)}
+                />
               </SettingRow>
               <SettingRow
                 title="请求超时"
@@ -1089,8 +1191,18 @@ function SettingsView({
                 />
               </SettingRow>
               <SettingRow
+                title="记住令牌"
+                description="可选写入 Windows 凭据管理器。关闭后令牌不落盘，下次需要重新输入。"
+              >
+                <Toggle
+                  label="记住令牌"
+                  checked={settings.rememberToken}
+                  onChange={(value) => onSettingChange("rememberToken", value)}
+                />
+              </SettingRow>
+              <SettingRow
                 title="认证令牌"
-                description="令牌仅在当前运行期间保留在内存中。"
+                description="默认只在当前运行期间保留在内存中。开启「记住令牌」后写入凭据管理器。"
               >
                 <button
                   type="button"
@@ -1105,7 +1217,7 @@ function SettingsView({
                 <ShieldCheck size={21} weight="duotone" />
                 <div>
                   <strong>凭据保护已开启</strong>
-                  <span>界面不会把认证令牌写入设置、活动或诊断日志。</span>
+                  <span>未勾选记住令牌时，界面不会把认证令牌写入设置、活动或诊断日志。</span>
                 </div>
               </div>
             </>
@@ -1202,6 +1314,7 @@ function WorkspaceWizard({
   onMount,
   onComplete,
   initialStep = 0,
+  drivePolicy = { allowed: ["V", "M", "R", "W"], forced: "" },
 }) {
   const [step, setStep] = useState(initialStep);
   const [showToken, setShowToken] = useState(false);
@@ -1218,7 +1331,7 @@ function WorkspaceWizard({
     tlsCA: "",
     tlsServerName: "",
     tlsInsecure: false,
-    drive: "V",
+    drive: drivePolicy.forced || drivePolicy.allowed?.[0] || "V",
     readOnly: false,
     scheduleAddr: "",
     workspaceId: "",
@@ -1233,9 +1346,13 @@ function WorkspaceWizard({
     setChecking(false);
     setMounting(false);
     setOperationError("");
+    setForm((current) => ({
+      ...current,
+      drive: drivePolicy.forced || drivePolicy.allowed?.[0] || current.drive,
+    }));
     const timer = window.setTimeout(() => firstField.current?.focus(), 80);
     return () => window.clearTimeout(timer);
-  }, [initialStep, open]);
+  }, [drivePolicy, initialStep, open]);
 
   if (!open) return null;
 
@@ -1523,9 +1640,15 @@ function WorkspaceWizard({
                   <span className="sr-only">盘符</span>
                   <select
                     value={form.drive}
+                    disabled={Boolean(drivePolicy.forced)}
                     onChange={(event) => updateField("drive", event.target.value)}
                   >
-                    {["V", "M", "R", "W"].map((letter) => (
+                    {(drivePolicy.forced
+                      ? [drivePolicy.forced]
+                      : drivePolicy.allowed?.length
+                        ? drivePolicy.allowed
+                        : ["V", "M", "R", "W"]
+                    ).map((letter) => (
                       <option value={letter} key={letter}>
                         {letter}:
                       </option>
@@ -1643,7 +1766,10 @@ export function App() {
   const [failure, setFailure] = useState(null);
   const [updatedAt, setUpdatedAt] = useState(null);
   const previousRoute = useRef(null);
+  const previousWriteback = useRef([]);
   const nextActivity = useRef(0);
+  const [writeback, setWriteback] = useState([]);
+  const [protocolRttMs, setProtocolRttMs] = useState(0);
   const [settings, setSettings] = useState(INITIAL_SETTINGS);
   const [workspaceConfig, setWorkspaceConfig] = useState(DEFAULT_WORKSPACE);
   const [desktopHost, setDesktopHost] = useState(false);
@@ -1651,6 +1777,12 @@ export function App() {
   const [appVersion, setAppVersion] = useState(fallbackVersion);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardInitialStep, setWizardInitialStep] = useState(0);
+  const [drivePolicy, setDrivePolicy] = useState({ allowed: ["V", "M", "R", "W"], forced: "" });
+  const [workspaceProfile, setWorkspaceProfile] = useState({
+    ignore_dirs: ["node_modules", "dist", "build", "target", ".venv", "__pycache__"],
+    hot_dirs: [".git", ".vscode", "src", "cmd", "internal"],
+  });
+  const [remoteGit, setRemoteGit] = useState(null);
   const [diagnosticRunning, setDiagnosticRunning] = useState(false);
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
@@ -1672,6 +1804,22 @@ export function App() {
     setFailure(status?.failure ?? null);
     if (status) setUpdatedAt(Date.now());
     setRoute(next);
+  }
+
+  function ingestWriteback(entries) {
+    const next = entries ?? [];
+    const events = newWritebackEvents(previousWriteback.current, next);
+    previousWriteback.current = next;
+    setWriteback(next);
+    if (!events.length) return;
+    setActivities((current) => [
+      ...events.map((event) => ({
+        ...event,
+        type: "sync",
+        icon: event.kind === "failed" || event.kind === "conflict" ? WarningCircle : event.kind === "uploaded" ? CheckCircle : Clock,
+      })),
+      ...current,
+    ].slice(0, 240));
   }
 
   useEffect(
@@ -1698,8 +1846,12 @@ export function App() {
         const state = await desktop.bootstrap();
         if (!active || !state) return;
         if (state.version) setAppVersion(state.version);
+        if (state.drivePolicy) setDrivePolicy(state.drivePolicy);
+        if (state.workspaceProfile) setWorkspaceProfile(state.workspaceProfile);
         setMountState(uiMountState(state.status?.state));
         updateRoute(state.status);
+        ingestWriteback(state.status?.writeback);
+        setProtocolRttMs(state.status?.protocolRttMs || 0);
         setWinFspReady(state.status?.winFspReady !== false);
         setSettings((current) => ({
           ...current,
@@ -1730,6 +1882,8 @@ export function App() {
           if (!active || !status) return;
           setMountState(uiMountState(status.state));
           updateRoute(status);
+          ingestWriteback(status.writeback);
+          setProtocolRttMs(status.protocolRttMs || 0);
           setWinFspReady(status.winFspReady !== false);
         } catch {
           // A transient status read must not interrupt an active mount.
@@ -1767,26 +1921,33 @@ export function App() {
   }
 
   async function performMount(config) {
+    const next = { ...config, networkVolume: settings.networkVolume };
     updateRoute(null);
     setMountState("connecting");
     addActivity(
       "正在建立安全连接",
-      `验证 ${config.address}、WinFsp 与远程工作区`,
+      `验证 ${next.address}、WinFsp 与远程工作区`,
       "connection",
       ArrowClockwise,
     );
     try {
-      const status = await desktop.mountWorkspace(config);
+      const status = await desktop.mountWorkspace(next);
       updateRoute(status);
-      setWorkspaceConfig(config);
+      ingestWriteback(status.writeback);
+      setWorkspaceConfig({
+        ...next,
+        ...(status?.workspace ?? {}),
+        token: next.token,
+        relayCredential: next.relayCredential,
+      });
       setMountState("mounted");
       addActivity(
-        `工作区已挂载到 ${config.drive}:`,
-        `${config.name} · ${config.workspace}`,
+        `工作区已挂载到 ${next.drive}:`,
+        `${next.name} · ${next.workspace}`,
         "success",
         HardDrive,
       );
-      showToast(`${config.name} 已安全挂载到 ${config.drive}:`);
+      showToast(`${next.name} 已安全挂载到 ${next.drive}:`);
       return status;
     } catch (error) {
       setMountState("error");
@@ -1867,6 +2028,13 @@ export function App() {
         return;
       }
       const status = details.status;
+      if (status.mount?.git) setRemoteGit(status.mount.git);
+      try {
+        const profile = await desktop.workspaceProfile();
+        if (profile) setWorkspaceProfile(profile);
+      } catch {
+        // Keep the last inferred profile when the host has no workspace yet.
+      }
       const state = uiMountState(status.state);
       setMountState(state);
       setWinFspReady(status.winFspReady);
@@ -1980,6 +2148,9 @@ export function App() {
         failure={failure}
         updatedAt={updatedAt}
         desktopHost={desktopHost}
+        writeback={writeback}
+        protocolRttMs={protocolRttMs}
+        remoteGit={remoteGit}
         onExport={exportLogs}
         appVersion={appVersion}
         mountState={mountState}
@@ -1996,6 +2167,7 @@ export function App() {
     settings: (
       <SettingsView
         settings={settings}
+        workspaceProfile={workspaceProfile}
         onSettingChange={handleSettingChange}
         onSave={saveSettings}
         onOpenConfig={() => showToast("正在打开 devmount.json", "info")}
@@ -2022,8 +2194,14 @@ export function App() {
       <WorkspaceWizard
         open={wizardOpen}
         initialStep={wizardInitialStep}
+        drivePolicy={drivePolicy}
         onClose={() => setWizardOpen(false)}
-        onCheck={desktop.checkWorkspace}
+        onCheck={async (config) => {
+          const result = await desktop.checkWorkspace(config);
+          if (result?.workspaceProfile) setWorkspaceProfile(result.workspaceProfile);
+          if (result?.git) setRemoteGit(result.git);
+          return result;
+        }}
         onMount={performMount}
         onComplete={completeWizard}
       />

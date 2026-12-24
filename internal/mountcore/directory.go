@@ -34,8 +34,9 @@ func (m *Mount) directoryPage(h openDirectory, resp protocol.ReadDirResp) Direct
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
 			path = platformwindows.JoinMountPath(h.Path, name)
 		}
-		entries[i] = FileInfo{Path: path, ParentNodeID: h.Info.NodeID, NodeID: entry.NodeID, Name: name,
+		info := FileInfo{Path: path, ParentNodeID: h.Info.NodeID, NodeID: entry.NodeID, Name: name,
 			IsDirectory: entry.FileType == protocol.FileTypeDirectory, Size: entry.Size, Mode: entry.Mode, ModTime: entry.ModTime}
+		entries[i] = m.overlayFileInfo(info)
 	}
 	// Do not let an old snapshot restore metadata invalidated by a write,
 	// watch event or recovery. Reading another page never extends its TTL.

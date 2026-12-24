@@ -9,6 +9,9 @@ type ABIVolumeInfo struct {
 	Name                    string
 	ReadOnly, CaseSensitive bool
 	MaxComponentLength      uint32
+	FileSystemName          string
+	DeviceType              uint32
+	Remote                  bool
 }
 type ABIFileInfo struct {
 	Path        string
@@ -96,7 +99,7 @@ func (a *DispatcherABI) Create(path string, isDirectory bool) NTStatus {
 func (a *DispatcherABI) GetVolumeInfo() (ABIVolumeInfo, NTStatus) {
 	info, status := a.bridge.GetVolumeInfo()
 	a.record("GetVolumeInfo", status, "")
-	return ABIVolumeInfo{Name: info.Name, ReadOnly: info.ReadOnly, CaseSensitive: info.CaseSensitive, MaxComponentLength: info.MaxComponentLength}, status
+	return ABIVolumeInfo{Name: info.Name, ReadOnly: info.ReadOnly, CaseSensitive: info.CaseSensitive, MaxComponentLength: info.MaxComponentLength, FileSystemName: info.FileSystemName, DeviceType: info.DeviceType, Remote: info.Remote}, status
 }
 func (a *DispatcherABI) GetFileInfo(path string) (ABIFileInfo, NTStatus) {
 	info, status := a.bridge.GetFileInfo(path)

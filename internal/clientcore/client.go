@@ -20,14 +20,15 @@ const (
 )
 
 type Client struct {
-	Addr           string
-	Conn           net.Conn
-	Dial           func(network, addr string) (net.Conn, error)
-	DialTimeout    time.Duration
-	RequestTimeout time.Duration
-	TLSConfig      *tls.Config
-	SessionID      uint64
-	RootNodeID     uint64
+	Addr            string
+	Conn            net.Conn
+	Dial            func(network, addr string) (net.Conn, error)
+	DialTimeout     time.Duration
+	RequestTimeout  time.Duration
+	TLSConfig       *tls.Config
+	SessionID       uint64
+	RootNodeID      uint64
+	ExtraIgnoreDirs []string
 
 	reqMu        requestGate
 	binaryData   bool // negotiated for Conn, protected by reqMu
@@ -36,6 +37,11 @@ type Client struct {
 
 	stateMu sync.RWMutex
 	state   RuntimeState
+
+	stallMu      sync.Mutex
+	stallCh      chan struct{}
+	stallBegan   time.Time
+	StallTimeout time.Duration
 }
 
 type RuntimeState struct {

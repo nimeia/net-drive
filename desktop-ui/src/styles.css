@@ -1087,6 +1087,11 @@ button:disabled {
   background: rgba(183, 198, 214, 0.1);
 }
 
+.activity-row__icon--sync {
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+
 .filter-bar {
   display: flex;
   flex-wrap: wrap;
@@ -1595,6 +1600,95 @@ button:disabled {
 .setting-row code {
   font-family: "Cascadia Mono", "Sarasa Mono SC", Consolas, monospace;
   font-size: 12px;
+}
+
+.setting-block {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 0;
+  border-top: 1px solid rgba(186, 210, 230, 0.08);
+}
+
+.setting-block strong {
+  font-size: 14px;
+}
+
+.setting-block > div:first-child {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.setting-block > div:first-child span {
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ignore-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ignore-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ignore-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-2);
+}
+
+.ignore-chip--extra {
+  background: var(--frost-soft);
+  color: var(--frost);
+}
+
+.ignore-chip button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.ignore-add {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.ignore-add__input,
+.setting-select {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  font: inherit;
+}
+
+.ignore-add__input {
+  width: 160px;
 }
 
 .toggle {

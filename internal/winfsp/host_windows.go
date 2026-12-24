@@ -5,7 +5,6 @@ package winfsp
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/winfsp/cgofuse/fuse"
@@ -312,13 +311,9 @@ func runCgofuseHost(ctx context.Context, h *Host) error {
 	nativeHost.SetCapReaddirPlus(true)
 	nativeHost.SetCapDeleteAccess(false)
 
-	opts := []string{"-o", "volname=devmount"}
-	if h.config.VolumePrefix != "" {
-		prefix := normalizeVolumePrefix(h.config.VolumePrefix)
-		opts = append(opts, "-o", "VolumePrefix="+prefix)
-	}
-	if h.config.DebugLog {
-		opts = append(opts, "-d")
+	opts := h.config.FuseOptions()
+	h.notifier = func(path string, action uint32) bool {
+		return nativeHost.Notify(path, action)
 	}
 
 	result := make(chan error, 1)
@@ -354,15 +349,4 @@ func runCgofuseHost(ctx context.Context, h *Host) error {
 			return fmt.Errorf("winfsp dispatcher did not stop for %s", h.config.MountPoint)
 		}
 	}
-}
-
-func normalizeVolumePrefix(prefix string) string {
-	if strings.HasPrefix(prefix, `\\`) {
-		return prefix
-	}
-	prefix = strings.Trim(prefix, `\`)
-	if !strings.Contains(prefix, `\`) {
-		prefix += `\share`
-	}
-	return `\\` + prefix
 }

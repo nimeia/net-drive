@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { diagnosis, failureView, newRouteEvents, routeView } from "../src/route.js";
+import { diagnosis, failureView, newRouteEvents, newWritebackEvents, routeView, writebackSummary } from "../src/route.js";
 
 const sample = {
   via: "udp", active: 1, setupMs: 160,
@@ -84,6 +84,31 @@ test("diagnosis distinguishes offline, partial failure, recovery, and latency", 
   assert.equal(diagnosis("mounted", true, routeView({ ...slow, via: "tcp" })).tone, "success");
   assert.equal(diagnosis("unmounted", true, null).tone, "pending");
   assert.equal(diagnosis("mounted", false, routeView(sample)).tone, "error");
+});
+
+test("writeback activity records pending, failure, conflict, and a completed upload", () => {
+  const pending = [{ path: "/src/main.go", state: "pending", size: 12 }];
+  const failed = [{ path: "/src/main.go", state: "failed", size: 12, error: "connection refused" }];
+  const first = newWritebackEvents([], pending);
+  assert.equal(first[0].title, "文件待上传");
+  assert.equal(first[0].kind, "pending");
+  const fail = newWritebackEvents(pending, failed);
+  assert.equal(fail[0].title, "上传失败");
+  assert.ok(fail[0].detail.includes("connection refused"));
+  const conflict = newWritebackEvents(pending, [{ path: "/src/main.go", state: "conflict", size: 12 }]);
+  assert.equal(conflict[0].title, "上传冲突");
+  const uploaded = newWritebackEvents(pending, []);
+  assert.equal(uploaded[0].title, "已上传到远端");
+  assert.deepEqual(newWritebackEvents(pending, pending), []);
+  assert.equal(writebackSummary(pending), "待上传 1");
+  assert.equal(writebackSummary(failed), "失败 1");
+  assert.equal(writebackSummary([]), "");
+});
+
+test("drive policy failures name the restricted letter path", () => {
+  const view = failureView({ stage: "local", reason: "drive_policy" });
+  assert.equal(view.title, "盘符被策略限制");
+  assert.equal(diagnosis("unmounted", true, null, { stage: "local", reason: "drive_policy" }).title, "盘符被策略限制");
 });
 
 test("failures retain history without treating it as active or echoing unknown codes", () => {

@@ -200,7 +200,7 @@ func (b DefaultBuilder) Build(config winclient.Config) (Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	authResp, err := cli.Auth(config.Token)
+	authResp, err := cli.Authenticate(config.Token)
 	if err != nil {
 		return nil, err
 	}

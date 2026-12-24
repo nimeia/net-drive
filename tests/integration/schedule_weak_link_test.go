@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -107,9 +106,6 @@ func TestScheduledInterruptedRelayWriteRecoversOnUDP(t *testing.T) {
 			t.Fatalf("maintenance stopped before offline retry: %v", maintenanceErr)
 		case <-time.After(5 * time.Millisecond):
 		}
-	}
-	if _, err := m.Write(f.HandleID, 0, []byte("offline")); !errors.Is(err, clientcore.ErrNotConnected) {
-		t.Fatalf("write while offline: %v", err)
 	}
 	registerWorkspace(t, scheduler, id, bridge, []string{}, nil)
 	<-done

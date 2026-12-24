@@ -43,8 +43,8 @@ func TestRecoveryCancellationInterruptsTLSHandshake(t *testing.T) {
 	cancel()
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("reconnectAndRecover error = %v, want context.Canceled", err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("TLS handshake did not stop on cancellation")
@@ -60,8 +60,8 @@ func TestRecoveryCancellationInterruptsStalledHello(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		if _, err := c.reconnectAndRecover(ctx, "token", time.Second); err != nil {
-			t.Fatal(err)
+		if _, err := c.reconnectAndRecover(ctx, "token", time.Second); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("reconnectAndRecover error = %v, want context.DeadlineExceeded", err)
 		}
 		if elapsed := time.Since(start); elapsed != 100*time.Millisecond {
 			t.Fatalf("canceled recovery took %v", elapsed)
@@ -83,8 +83,8 @@ func TestRecoveryCanceledDuringCustomDialDoesNotSendHello(t *testing.T) {
 		cancel()
 		return conn, nil
 	}
-	if _, err := c.reconnectAndRecover(ctx, "token", time.Second); err != nil {
-		t.Fatal(err)
+	if _, err := c.reconnectAndRecover(ctx, "token", time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reconnectAndRecover error = %v, want context.Canceled", err)
 	}
 	if conn.writes != 0 || c.Conn != nil {
 		t.Fatalf("used socket returned after cancellation: writes=%d connected=%t", conn.writes, c.Conn != nil)
@@ -113,8 +113,8 @@ func TestRecoveryBacksOffDuringOutage(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 				defer cancel()
 				start := time.Now()
-				if _, err := c.reconnectAndRecover(ctx, "token", tt.delay); err != nil {
-					t.Fatal(err)
+				if _, err := c.reconnectAndRecover(ctx, "token", tt.delay); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("reconnectAndRecover error = %v, want context.DeadlineExceeded", err)
 				}
 				if elapsed := time.Since(start); elapsed != time.Minute {
 					t.Fatalf("canceled retry waited %v", elapsed)

@@ -8,6 +8,7 @@ import (
 type HostConfig struct {
 	MountPoint, VolumePrefix, Backend string
 	DebugLog                          bool
+	NetworkVolume                     bool
 }
 
 type Host struct {
@@ -17,6 +18,14 @@ type Host struct {
 	abi        *DispatcherABI
 	service    *DispatcherService
 	binding    BindingInfo
+	notifier   func(path string, action uint32) bool
+}
+
+func (h *Host) Notify(path string, action uint32) bool {
+	if h == nil || h.notifier == nil {
+		return false
+	}
+	return h.notifier(path, action)
 }
 
 func NewHost(config HostConfig, adapter *adapterpkg.Adapter) *Host {

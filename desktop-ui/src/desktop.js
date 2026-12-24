@@ -12,6 +12,25 @@ export async function bootstrap() {
   return backend()?.Bootstrap?.() ?? null;
 }
 
+export async function drivePolicy() {
+  const hosted = backend();
+  if (hosted?.DrivePolicy) {
+    return hosted.DrivePolicy();
+  }
+  return { allowed: ["V", "M", "R", "W"], forced: "" };
+}
+
+export async function workspaceProfile() {
+  const hosted = backend();
+  if (hosted?.WorkspaceProfile) {
+    return hosted.WorkspaceProfile();
+  }
+  return {
+    ignore_dirs: ["node_modules", "dist", "build", "target", ".venv", "__pycache__"],
+    hot_dirs: [".git", ".vscode", "src", "cmd", "internal"],
+  };
+}
+
 export async function checkWorkspace(config) {
   const target = backend();
   if (!target) {

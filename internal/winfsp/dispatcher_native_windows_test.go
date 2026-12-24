@@ -6,7 +6,24 @@ import (
 	"syscall"
 	"testing"
 	"unsafe"
+
+	"developer-mount/internal/mountcore"
+	adapterpkg "developer-mount/internal/winfsp/adapter"
 )
+
+func TestDefaultVolumeParamsDisablesFileInfoTimeout(t *testing.T) {
+	mount := mountcore.New(nil, mountcore.Options{RootNodeID: 1})
+	callbacks := NewCallbacks(adapterpkg.New(mount))
+	params := defaultVolumeParams(HostConfig{MountPoint: "V:"}, callbacks)
+	timeout := uint32(params[32]) | uint32(params[33])<<8 | uint32(params[34])<<16 | uint32(params[35])<<24
+	if timeout != 0 {
+		t.Fatalf("FileInfoTimeout = %d, want 0", timeout)
+	}
+	flags := uint32(params[36]) | uint32(params[37])<<8 | uint32(params[38])<<16 | uint32(params[39])<<24
+	if flags&(1<<14) == 0 {
+		t.Fatalf("FlushAndPurgeOnCleanup missing from volume flags 0x%x", flags)
+	}
+}
 
 func TestNativeWinFspStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(nativeVolumeParams{}); got != 504 {

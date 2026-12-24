@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,6 +39,8 @@ type journalBroker struct {
 	oldest           int // index of the oldest retained event
 	watches          map[uint64]*watchSubscription
 	recoveredWatches map[recoveredWatchKey]uint64
+	waitMu           sync.Mutex
+	waitCh           chan struct{}
 }
 
 func newJournalBroker(backend *metadataBackend, now func() time.Time, retention int) *journalBroker {
@@ -50,6 +53,7 @@ func newJournalBroker(backend *metadataBackend, now func() time.Time, retention 
 		retention:        retention,
 		watches:          make(map[uint64]*watchSubscription),
 		recoveredWatches: make(map[recoveredWatchKey]uint64),
+		waitCh:           make(chan struct{}),
 	}
 	j.nextWatchID.Store(5000)
 	return j
@@ -174,11 +178,12 @@ func (j *journalBroker) ResyncForSession(sessionID, watchID uint64) (protocol.Re
 // report a complete change set. New subscriptions start after the gap.
 func (j *journalBroker) requireResync() {
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	j.nextSeq.Add(1)
 	clear(j.events)
 	j.events = j.events[:0]
 	j.oldest = 0
+	j.mu.Unlock()
+	j.signalWaiters()
 }
 
 func (j *journalBroker) Append(event protocol.WatchEvent) {
@@ -202,6 +207,46 @@ func (j *journalBroker) Append(event protocol.WatchEvent) {
 		j.oldest = (j.oldest + 1) % j.retention
 	}
 	j.mu.Unlock()
+	j.signalWaiters()
+}
+
+func (j *journalBroker) signalWaiters() {
+	j.waitMu.Lock()
+	defer j.waitMu.Unlock()
+	if j.waitCh == nil {
+		j.waitCh = make(chan struct{})
+		return
+	}
+	select {
+	case <-j.waitCh:
+	default:
+		close(j.waitCh)
+	}
+	j.waitCh = make(chan struct{})
+}
+
+func (j *journalBroker) PollWait(sessionID, watchID, afterSeq uint64, maxEvents uint32, wait time.Duration) (protocol.PollEventsResp, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		j.waitMu.Lock()
+		ch := j.waitCh
+		j.waitMu.Unlock()
+		resp, err := j.PollForSession(sessionID, watchID, afterSeq, maxEvents)
+		if err != nil || len(resp.Events) > 0 || resp.NeedsResync || wait <= 0 {
+			return resp, err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return resp, nil
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-ch:
+			timer.Stop()
+		case <-timer.C:
+			return j.PollForSession(sessionID, watchID, afterSeq, maxEvents)
+		}
+	}
 }
 
 func (j *journalBroker) watchByID(watchID uint64) (*watchSubscription, error) {

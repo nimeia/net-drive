@@ -16,6 +16,11 @@ func (c *Client) request(channel protocol.Channel, opcode protocol.Opcode, reqPa
 		timeout = defaultRequestTimeout
 	}
 	deadline := time.Now().Add(timeout)
+	if c.Conn == nil {
+		if err := c.waitForConn(deadline); err != nil {
+			return err
+		}
+	}
 	if !c.reqMu.lockUntil(deadline) {
 		return ErrRequestQueueTimeout
 	}
@@ -128,6 +133,13 @@ func DecodeInto(payload []byte, out any) error {
 		return nil
 	case *protocol.AuthResp:
 		resp, err := transport.DecodePayload[protocol.AuthResp](payload)
+		if err != nil {
+			return err
+		}
+		*target = resp
+		return nil
+	case *protocol.TokenExchangeResp:
+		resp, err := transport.DecodePayload[protocol.TokenExchangeResp](payload)
 		if err != nil {
 			return err
 		}

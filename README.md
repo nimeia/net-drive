@@ -146,6 +146,18 @@ go test ./tests/integration -run TestRealisticMixedBrowseSaveWatchPressure -coun
 
 ## Productized startup
 
+One-command server layout (binary, config, generated token, health URL):
+
+```bash
+./scripts/install-server.sh --layout ./dist/server-install --root /path/to/workspace
+```
+
+```powershell
+pwsh -File .\scripts\install-server.ps1 -Layout .\dist\server-install -Root C:\workspace
+```
+
+See `docs/architecture/server-install.md`. Enterprise token exchange, silent MSI, and drive-letter policy: `docs/architecture/enterprise.md`.
+
 ```bash
 go run ./cmd/devmount-server -config ./configs/devmount.example.json
 ```

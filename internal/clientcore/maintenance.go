@@ -24,8 +24,12 @@ type RecoveryReport struct {
 type MaintenanceOptions struct {
 	AuthToken string
 	// RetryDelay is the initial wait after an unsuccessful recovery attempt.
-	RetryDelay  time.Duration
-	OnRecovered func(RecoveryReport) error
+	RetryDelay time.Duration
+	// StallTimeout keeps the volume online while I/O queues during reconnect.
+	// Past this threshold MaintainSession returns ErrStallTimeout.
+	StallTimeout time.Duration
+	OnRecovered  func(RecoveryReport) error
+	OnStall      func(time.Duration)
 }
 
 func (c *Client) MaintainSession(ctx context.Context, opts MaintenanceOptions) error {
@@ -35,6 +39,10 @@ func (c *Client) MaintainSession(ctx context.Context, opts MaintenanceOptions) e
 	if opts.RetryDelay <= 0 {
 		opts.RetryDelay = time.Second
 	}
+	if opts.StallTimeout <= 0 {
+		opts.StallTimeout = defaultStallTimeout
+	}
+	c.StallTimeout = opts.StallTimeout
 	for {
 		interval := c.heartbeatInterval()
 		timer := time.NewTimer(interval)
@@ -49,9 +57,26 @@ func (c *Client) MaintainSession(ctx context.Context, opts MaintenanceOptions) e
 		if _, err := c.Heartbeat(); err == nil || errors.Is(err, ErrRequestQueueTimeout) {
 			continue
 		}
-		report, err := c.reconnectAndRecover(ctx, opts.AuthToken, opts.RetryDelay)
+		c.BeginStall()
+		stallCtx, cancel := context.WithTimeout(ctx, opts.StallTimeout)
+		report, err := c.reconnectAndRecover(stallCtx, opts.AuthToken, opts.RetryDelay)
+		cancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				c.EndStall()
+				return nil
+			}
+			if errors.Is(err, context.DeadlineExceeded) || stallCtx.Err() == context.DeadlineExceeded {
+				if opts.OnStall != nil {
+					opts.OnStall(c.StallDuration())
+				}
+				return ErrStallTimeout
+			}
 			return err
+		}
+		c.EndStall()
+		if opts.OnStall != nil {
+			opts.OnStall(0)
 		}
 		if ctx.Err() != nil {
 			return nil
@@ -93,6 +118,7 @@ func (c *Client) reconnectAndRecover(ctx context.Context, token string, retryDel
 		next.Dial, next.TLSConfig = c.Dial, c.TLSConfig
 		next.DialTimeout, next.RequestTimeout = c.DialTimeout, c.RequestTimeout
 		next.RootNodeID = c.RootNodeID
+		next.ExtraIgnoreDirs = append([]string(nil), c.ExtraIgnoreDirs...)
 		next.nextReqID.Store(c.nextReqID.Load())
 		if err := next.connectContext(ctx); err == nil {
 			// Close only this private socket on cancellation. Client.Close
@@ -128,14 +154,17 @@ func (c *Client) reconnectAndRecover(ctx context.Context, token string, retryDel
 			delay = min(2*delay, maxDelay)
 		}
 	}
-	return RecoveryReport{}, nil
+	if err := ctx.Err(); err != nil {
+		return RecoveryReport{}, err
+	}
+	return RecoveryReport{}, ErrStallTimeout
 }
 
 func (c *Client) restoreSession(token string, lease uint32, snapshot RecoverySnapshot) (RecoveryReport, error) {
 	if _, err := c.Hello(); err != nil {
 		return RecoveryReport{}, fmt.Errorf("renegotiate protocol: %w", err)
 	}
-	if _, err := c.Auth(token); err != nil {
+	if _, err := c.Authenticate(token); err != nil {
 		return RecoveryReport{}, fmt.Errorf("reauthenticate: %w", err)
 	}
 	if _, err := c.ResumeSession(snapshot.SessionID, snapshot.ClientInstanceID); err != nil {

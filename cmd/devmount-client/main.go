@@ -39,7 +39,7 @@ func main() {
 	}
 	fmt.Printf("hello: server=%s version=%s selected=%d\n", helloResp.ServerName, helloResp.ServerVersion, helloResp.SelectedProtocolVersion)
 
-	authResp, err := c.Auth(*token)
+	authResp, err := c.Authenticate(*token)
 	if err != nil {
 		log.Fatal(err)
 	}

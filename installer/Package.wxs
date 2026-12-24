@@ -26,6 +26,8 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/nimeia/net-drive/issues" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/nimeia/net-drive" />
     <Property Id="ARPCOMMENTS" Value="Mount remote development workspaces as Windows drive letters." />
+    <Property Id="ALLOWEDDRIVES" Secure="yes" />
+    <Property Id="FORCEDDRIVE" Secure="yes" />
     <Property Id="WINDOWSBUILDNUMBER" Secure="yes">
       <RegistrySearch
         Id="WindowsBuildNumberSearch"
@@ -110,6 +112,21 @@
             Value="1"
             KeyPath="yes" />
         </Component>
+        <Component Id="DeveloperMountDrivePolicy" Guid="{A7E3C2B1-4D55-4F10-9C21-88B0C3D4E5F6}" Bitness="always64" Condition="ALLOWEDDRIVES OR FORCEDDRIVE">
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\nimeia\DeveloperMount"
+            Name="AllowedDrives"
+            Type="string"
+            Value="[ALLOWEDDRIVES]" />
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\nimeia\DeveloperMount"
+            Name="ForcedDrive"
+            Type="string"
+            Value="[FORCEDDRIVE]"
+            KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
 
@@ -132,6 +149,7 @@
       <ComponentRef Id="DeveloperMountApplication" />
       <ComponentRef Id="DeveloperMountWinFspHostComponent" />
       <ComponentRef Id="DeveloperMountDocumentation" />
+      <ComponentRef Id="DeveloperMountDrivePolicy" />
       <ComponentRef Id="DeveloperMountProgramsFolderCleanup" />
     </Feature>
   </Package>

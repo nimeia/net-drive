@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,19 +13,26 @@ import (
 )
 
 type ServerConfig struct {
-	Addr                string `json:"addr"`
-	RootPath            string `json:"root_path"`
-	AuthToken           string `json:"auth_token,omitempty"`
-	AuthTokenEnv        string `json:"auth_token_env,omitempty"`
-	JournalRetention    int    `json:"journal_retention"`
-	StatusAddr          string `json:"status_addr"`
-	AuditLogPath        string `json:"audit_log_path"`
-	TLSCertFile         string `json:"tls_cert_file,omitempty"`
-	TLSKeyFile          string `json:"tls_key_file,omitempty"`
-	WatchEnabled        *bool  `json:"watch_enabled,omitempty"`
-	WatchIntervalMillis int    `json:"watch_interval_ms,omitempty"`
-	WatchMaxEntries     int    `json:"watch_max_entries,omitempty"`
-	MaxConnections      int    `json:"max_connections,omitempty"`
+	Addr                  string        `json:"addr"`
+	RootPath              string        `json:"root_path"`
+	AuthToken             string        `json:"auth_token,omitempty"`
+	AuthTokenEnv          string        `json:"auth_token_env,omitempty"`
+	JournalRetention      int           `json:"journal_retention"`
+	StatusAddr            string        `json:"status_addr"`
+	AuditLogPath          string        `json:"audit_log_path"`
+	TLSCertFile           string        `json:"tls_cert_file,omitempty"`
+	TLSKeyFile            string        `json:"tls_key_file,omitempty"`
+	WatchEnabled          *bool         `json:"watch_enabled,omitempty"`
+	WatchIntervalMillis   int           `json:"watch_interval_ms,omitempty"`
+	WatchMaxEntries       int           `json:"watch_max_entries,omitempty"`
+	MaxConnections        int           `json:"max_connections,omitempty"`
+	AccessTokens          []AccessToken `json:"access_tokens,omitempty"`
+	TokenTTLSeconds       int           `json:"token_ttl_seconds,omitempty"`
+	TokenHMACSecret       string        `json:"token_hmac_secret,omitempty"`
+	SsoHMACSecret         string        `json:"sso_hmac_secret,omitempty"`
+	RequireExchangedToken bool          `json:"require_exchanged_token,omitempty"`
+	TLSClientCAFile       string        `json:"tls_client_ca_file,omitempty"`
+	ExtraIgnoreDirs       []string      `json:"extra_ignore_dirs,omitempty"`
 }
 
 func LoadServerConfig(path string) (ServerConfig, error) {
@@ -87,12 +95,36 @@ func (c ServerConfig) ApplyToServer(s *Server) error {
 	if c.MaxConnections > 0 {
 		s.MaxConnections = c.MaxConnections
 	}
+	if len(c.AccessTokens) > 0 {
+		s.AccessTokens = append([]AccessToken(nil), c.AccessTokens...)
+	}
+	if c.TokenTTLSeconds > 0 {
+		s.TokenTTL = time.Duration(c.TokenTTLSeconds) * time.Second
+	}
+	if c.TokenHMACSecret != "" {
+		s.TokenHMACKey = []byte(c.TokenHMACSecret)
+	}
+	if c.SsoHMACSecret != "" {
+		s.SsoHMACKey = []byte(c.SsoHMACSecret)
+	}
+	s.RequireExchangedToken = c.RequireExchangedToken
+	if len(c.ExtraIgnoreDirs) > 0 {
+		s.ExtraIgnoreDirs = append([]string(nil), c.ExtraIgnoreDirs...)
+	}
 	if c.TLSCertFile != "" {
 		tlsConfig, err := LoadServerTLSConfig(c.TLSCertFile, c.TLSKeyFile)
 		if err != nil {
 			return err
 		}
 		s.TLSConfig = tlsConfig
+	}
+	if c.TLSClientCAFile != "" {
+		if s.TLSConfig == nil {
+			return fmt.Errorf("tls_client_ca_file requires tls_cert_file and tls_key_file")
+		}
+		if err := applyClientCA(s.TLSConfig, c.TLSClientCAFile); err != nil {
+			return err
+		}
 	}
 	if c.AuditLogPath != "" {
 		audit, err := NewAuditLogger(c.AuditLogPath)
@@ -115,6 +147,20 @@ func LoadServerTLSConfig(certFile, keyFile string) (*tls.Config, error) {
 	}, nil
 }
 
+func applyClientCA(cfg *tls.Config, caFile string) error {
+	pem, err := os.ReadFile(caFile)
+	if err != nil {
+		return fmt.Errorf("read TLS client CA file: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return fmt.Errorf("tls_client_ca_file %q contains no certificates", caFile)
+	}
+	cfg.ClientCAs = pool
+	cfg.ClientAuth = tls.VerifyClientCertIfGiven
+	return nil
+}
+
 func (s *Server) ValidateConfiguration() error {
 	if s.Addr == "" {
 		return fmt.Errorf("listen address is required")
@@ -125,6 +171,20 @@ func (s *Server) ValidateConfiguration() error {
 	}
 	if err := validateAuthToken(s.AuthToken); err != nil {
 		return err
+	}
+	for i, tok := range s.AccessTokens {
+		if err := validateAuthToken(tok.Token); err != nil {
+			return fmt.Errorf("access_tokens[%d]: %w", i, err)
+		}
+	}
+	if s.TokenTTL < 0 || s.TokenTTL > maxTokenTTL {
+		return fmt.Errorf("token ttl must be between 0 and 24h")
+	}
+	if len(s.SsoHMACKey) > 0 && len(s.SsoHMACKey) < 16 {
+		return fmt.Errorf("sso_hmac_secret must be at least 16 bytes")
+	}
+	if len(s.TokenHMACKey) > 0 && len(s.TokenHMACKey) < 16 {
+		return fmt.Errorf("token_hmac_secret must be at least 16 bytes")
 	}
 	if !isLoopbackHost(host) && s.TLSConfig == nil {
 		return fmt.Errorf("TLS is required when listening on non-loopback address %q", s.Addr)

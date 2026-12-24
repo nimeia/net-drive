@@ -33,6 +33,8 @@ const (
 	OpcodeHeartbeatReq      Opcode = 9
 	OpcodeHeartbeatResp     Opcode = 10
 	OpcodeErrorResp         Opcode = 11
+	OpcodeTokenExchangeReq  Opcode = 12
+	OpcodeTokenExchangeResp Opcode = 13
 
 	OpcodeLookupReq     Opcode = 20
 	OpcodeLookupResp    Opcode = 21
@@ -103,6 +105,19 @@ const (
 // channel Data. JSON remains the default, including for all error responses.
 const FeatureBinaryData = "binary-data-v1"
 
+// FeatureEventsWait lets PollEvents block until an event or timeout.
+const FeatureEventsWait = "events-wait-v1"
+
+// FeatureTokenExchange issues a short-lived mount token from a bootstrap
+// secret, an enterprise JWT, or a verified TLS client certificate.
+const FeatureTokenExchange = "token-exchange-v1"
+
+const (
+	GrantBootstrap         = "bootstrap"
+	GrantJWTBearer         = "jwt-bearer"
+	GrantClientCertificate = "client-certificate"
+)
+
 type Header struct {
 	Magic         [4]byte
 	Version       uint8
@@ -129,16 +144,43 @@ type HelloReq struct {
 }
 
 type HelloResp struct {
-	ServerName              string        `json:"server_name"`
-	ServerVersion           string        `json:"server_version"`
-	SelectedProtocolVersion uint8         `json:"selected_protocol_version"`
-	ServerTime              string        `json:"server_time"`
-	Capabilities            CapabilitySet `json:"capabilities"`
+	ServerName              string            `json:"server_name"`
+	ServerVersion           string            `json:"server_version"`
+	SelectedProtocolVersion uint8             `json:"selected_protocol_version"`
+	ServerTime              string            `json:"server_time"`
+	Capabilities            CapabilitySet     `json:"capabilities"`
+	WorkspaceProfile        *WorkspaceProfile `json:"workspace_profile,omitempty"`
+	Git                     *GitHint          `json:"git,omitempty"`
+}
+
+// WorkspaceProfile is the inferred ignore/hot directory set for a workspace.
+type WorkspaceProfile struct {
+	IgnoreDirs []string `json:"ignore_dirs,omitempty"`
+	HotDirs    []string `json:"hot_dirs,omitempty"`
+}
+
+// GitHint is a read-only view of the server workspace .git, if present.
+type GitHint struct {
+	Present bool   `json:"present"`
+	Branch  string `json:"branch,omitempty"`
+	Head    string `json:"head,omitempty"`
 }
 
 type AuthReq struct {
 	Scheme string `json:"scheme"`
 	Token  string `json:"token"`
+}
+
+type TokenExchangeReq struct {
+	GrantType string `json:"grant_type"`
+	Assertion string `json:"assertion,omitempty"`
+}
+
+type TokenExchangeResp struct {
+	Token     string `json:"token"`
+	ExpiresAt string `json:"expires_at"`
+	Principal string `json:"principal"`
+	ReadOnly  bool   `json:"read_only"`
 }
 
 type AuthResp struct {
@@ -149,9 +191,10 @@ type AuthResp struct {
 }
 
 type CreateSessionReq struct {
-	ClientInstanceID      string `json:"client_instance_id"`
-	RequestedLeaseSeconds uint32 `json:"requested_lease_seconds"`
-	MountName             string `json:"mount_name,omitempty"`
+	ClientInstanceID      string   `json:"client_instance_id"`
+	RequestedLeaseSeconds uint32   `json:"requested_lease_seconds"`
+	MountName             string   `json:"mount_name,omitempty"`
+	ExtraIgnoreDirs       []string `json:"extra_ignore_dirs,omitempty"`
 }
 
 type CreateSessionResp struct {
@@ -406,6 +449,7 @@ type PollEventsReq struct {
 	WatchID   uint64 `json:"watch_id"`
 	AfterSeq  uint64 `json:"after_seq"`
 	MaxEvents uint32 `json:"max_events"`
+	WaitMS    uint32 `json:"wait_ms,omitempty"`
 }
 
 type PollEventsResp struct {
@@ -569,6 +613,7 @@ func DefaultCapabilities() CapabilitySet {
 			"lookup", "getattr", "readdir", "close-dir", "create-dir", "remove-dir", "read-open",
 			"create", "write", "flush", "truncate", "rename", "delete-on-close",
 			"watcher-journal", "subscribe", "poll-events", "ack-events", "resync-snapshot", "unsubscribe",
+			FeatureEventsWait,
 			"recover-handles", "revalidate-cache", "resubscribe-watch",
 			"recover-dir-cursors", FeatureBinaryData,
 		},

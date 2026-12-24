@@ -354,7 +354,7 @@
 - [x] 新增 `/runtimez` 状态入口
 - [x] 新增 `cmd/devmount-soak` 与 `scripts/run-sampled-soak.{sh,ps1}`
 - [x] 为 runtime snapshot 与 status handler 补单测
-- [ ] 跑完 3~5 分钟 sampled soak 并回填最终报告（沙盒受单次 35s 命令上限影响，当前仓库已具备本地执行入口）
+- [x] 跑完 3 分钟 sampled soak 并回填最终报告（`docs/architecture/test-report-iter44-sampled-soak.md`，errors=0）
 
 
 ## Iter 45 — mixed workload 长尾优化与可观测性补强
@@ -364,12 +364,12 @@
 - [x] 为 control path 增加 server 侧延迟采样（hello / auth / create_session / resume_session / heartbeat）
 - [x] 将 control path 延迟采样接入 `/runtimez` 与 sampled soak 报告
 - [x] 将 session / journal 锁等待观测接入 sampled soak CSV/Markdown 报告
-- [ ] 跑一轮本地 3~5 分钟 sampled soak，导出最终 CSV / Markdown 报告并对比 Iter 43/44 基线
+- [x] 跑一轮本地 3 分钟 sampled soak，导出 CSV / Markdown（goroutine 32→33，handles 回落 0，errors=0）
 
 ### P1
-- [ ] 降级或静默 fault injection 下预期的连接级 EOF / half-close / delayed-write 错误日志
+- [x] 降级或静默 fault injection 下预期的连接级 EOF / half-close / delayed-write 错误日志（Iter 47 计数收口，本机 soak logged=0）
 - [ ] 继续压缩 metadata 热路径锁域与持锁区间，复查 attr / negative / dir snapshot / small file cache 的过期读路径
-- [ ] 在 soak 报告中补 watch backlog 长时趋势结论
+- [x] 在 soak 报告中补 watch backlog 长时趋势结论（peak 15，结束回落 0）
 
 ### P2
 - [ ] 验证 3~5 分钟 soak 下 heap / goroutine / sessions / handles / dir cursors 是否稳定回落
@@ -380,7 +380,7 @@
 - [x] 在 `/runtimez` 中新增 fault log counters
 - [x] 将 fault log counters 接入 `cmd/devmount-soak` CSV / Markdown 报告
 - [x] 为 fault log observer 补单测
-- [ ] 跑通 targeted tests / build / dry-run 验证链路
+- [x] 跑通 targeted tests / build / dry-run 验证链路
 
 
 ## Iter 48 — 本地 sampled soak / mixed workload 回归对比
@@ -427,4 +427,135 @@
 - [x] 接入 Wails/WebView2 原生无边框 Windows 窗口与窗口控制
 - [x] 修复 WinFsp 默认 VolumePrefix 导致的 STATUS_INVALID_PARAMETER
 - [x] 在本机完成 WebView2 原生窗口启动与真实 WinFsp 盘符挂载验证
+
+## Iter 51 — 真实盘符编辑器保存合同
+
+- [x] 对 shipped create/write/flush/close/rename/truncate 增加原子替换合同（临时文件写入后 rename 覆盖，磁盘只有新字节、临时名消失、mtime 不早于保存）
+- [x] 覆盖 overwrite + truncate：flush/close 后 lookup/read/磁盘 size 与内容一致
+- [x] 写句柄仍打开时再开读句柄：读取成功且不截断写者数据
+- [x] 合同同时覆盖 metadata backend 与 integration 客户端 RPC
+- [x] 若环境有 WinFsp，补一次真实盘符保存；当前以集成测试为门禁
+
+## Iter 52 — 写回缓存（vfs writes 档）
+
+- [x] mountcore 可选 `WritebackDir`：Write/Truncate 落本地 cache，Flush/Close 立刻成功
+- [x] 未刷出读命中本地副本，GetAttr 覆盖 dirty size
+- [x] 后台 upload；generation（NodeID+Size+ModTime）校验，远端变更标冲突，不盲目回放
+- [x] 进程退出后 manifest 可恢复；重连 `ApplyRecovery` 后 Kick 再传
+- [x] Snapshot / status.json 暴露 pending/failed/conflict；桌面活动页与诊断计数
+- [x] 产品路径 `devmount-winfsp -writeback-dir` 与桌面挂载参数接入
+
+## Iter 53 — 本地盘外观
+
+- [x] 默认 `WinFsp.Disk`：空 VolumePrefix、`FileSystemName=NTFS`、`FILE_DEVICE_DISK` / 非远程
+- [x] 设置「作为网络卷挂载」→ `-network-volume` → `WinFsp.Net` + 生成 UNC 前缀
+- [x] `GetVolumeInfo` 暴露 FileSystemName / DeviceType / Remote；诊断页显示卷类型
+- [x] 盘符合同：`DriveRoot` / `FileURL` 产出 `V:\` 与 `file:///V:/...`，不是 `\\server\share`
+- [x] 本机 WinFsp 实机挂载验证 `GetDriveType == DRIVE_FIXED`（`TestLiveWinFspDriveSaveGitAndDriveType`）
+
+## Iter 54 — 共享访问与刷新语义
+
+- [x] 打开默认 `ShareAll`（读/写/删除共享）；写句柄仍打开时允许读打开、GetAttr、无关 rename
+- [x] Flush 后 GetAttr / GetHandleInfo 立即看到新 size/mtime；写回缓存 overlay mtime
+- [x] WinFsp `FileInfoTimeout=0` + `FlushAndPurgeOnCleanup`，避免内核缓存旧长度
+- [x] rename replace 后 Lookup 旧名失败，新目录列举不含临时名；目标打开时仍可替换
+- [x] 保存瞬间并行 GetAttr 合同（mountcore / metadata backend / integration）
+- [x] 本机 WinFsp 实机盘符：保存瞬间并行 `git status` 与 `GetFileAttributes`
+
+## 下一步 — 编辑器工作区挂载（不做网盘）
+
+完整计划见 [docs/architecture/dev-plan-editor-workspace.md](docs/architecture/dev-plan-editor-workspace.md)。
+
+非目标：Google Drive / OneDrive / S3 / 通用 SFTP 网盘等映射。只强化自有协议上的远程开发工作区。
+
+| 阶段 | 迭代 | 目标 |
+| --- | --- | --- |
+| A 保存路径 | 51–54 | 编辑器原子保存合同、写回缓存、本地盘外观、share/flush |
+| B Git 与监视 | 55–57 | Git 盘符合同、推送式 watch、FSMonitor |
+| C 日常可用性 | 58–60 | 凭据与自动挂载、断线保卷、CLI |
+| D 工作区感知 | 61–63 | 忽略目录产品化、`.git` 缓存策略、真实仓库门禁 |
+| E 弱网档 | 64–65 | 热文件 local-first、上传队列 |
+| F 交付 | 66–68 | 一条命令装服务端、只读令牌 ACL、可选企业收口 |
+
+## Iter 55 — Git 盘符合同
+
+- [x] mkdir 已存在的 `.git` 返回 `EEXIST`（`ErrAlreadyExists` / `STATUS_OBJECT_NAME_COLLISION`），不是 `EPERM`
+- [x] 通过 shipped mount/client 路径覆盖 git init 序列：HEAD / index / refs / 空目录 / 大小写 / 只读
+- [x] `.git` getattr 热路径与 ≤256KB 小文件缓存，watch 失效
+- [x] ~1000 文件 getattr/`git status` 基线（`TestGitStatusWalkRecordsBaseline` + `BenchmarkGitStatusWalk1000`）
+- [x] 文档写明 Git 在 Windows 客户端跑，远端不跑 Git
+- [x] `git add` / `commit` / `status` / `diff` 对服务端工作区合同（`git` 在 PATH 时）；真实盘符由 `DEVMOUNT_TEST_DRIVE` 补跑
+
+## Iter 56 — 推送式 watch
+
+- [x] `PollEvents.WaitMS` + journal `PollWait`；feature `events-wait-v1`
+- [x] journal 拉取保留为 resync fallback
+- [x] MaintainWatch 使用 PushWait，成功路径不再额外 sleep
+- [x] 本机写入、远端/外部写入、overflow 清缓存并通知
+
+## Iter 57 — FSMonitor 与编辑器监视
+
+- [x] 通知覆盖 create / delete / rename / 子目录
+- [x] 卷保持 `WinFsp.Disk`，RDCW 走本地盘缓冲
+- [x] 诊断 watch 健康：最后事件、overflow、journal lag、degraded/rebuild
+- [x] overflow 时 UI/诊断显示监视降级并重建
+
+## Iter 58 — 凭据与自动挂载
+
+- [x] 「记住令牌」写入 Windows Credential Manager（DPAPI）；关闭后删除且设置 JSON 不含令牌
+- [x] 启动时自动挂载上次工作区；失败原因区分 WinFsp / 网络 / 令牌
+- [x] 商店隐私文案改为可选保存凭据
+
+## Iter 59 — 重连时卷不消失
+
+- [x] 断线后 I/O 排队等待会话恢复，超过 StallTimeout（默认 15s）卸载并提示需要重新挂载
+- [x] 已打开文件 local-first 可读；未打开文件断线不可用
+
+## Iter 60 — CLI
+
+- [x] `devmount status | mount | unmount | logs`
+- [x] 与 `devmount-winfsp -op` 对齐；非零退出码映射错误状态
+
+## Iter 61 — 忽略目录产品化
+
+- [x] watch / 预取跳过 `node_modules` 及 `.gitignore` 补充目录，不覆盖热目录
+- [x] 设置页展示推断出的忽略目录，可手动追加（下次挂载发给服务端）
+
+## Iter 62 — `.git` 元数据策略
+
+- [x] `.git/index`、`HEAD`、`refs` 小文件缓存随 watch 失效
+- [x] 文档说明不要两台机器同时写同一份 `.git`
+- [x] 只读远端 Git 诊断：Hello/`/status`/诊断页展示 branch 与 HEAD
+
+## Iter 63 — 性能门禁接到真实工作区
+
+- [x] `BenchmarkGitStatusWalk1000` / `BenchmarkWatchPollWait` / `BenchmarkEditorSaveFlush` 写入 `benchmarks/thresholds.json`
+
+## Iter 64 — 热文件本地副本
+
+- [x] Open 过的文件 pin 到写回目录，断线仍可读写
+- [x] 两边都改过 → 冲突，保留两边，不静默覆盖
+
+## Iter 65 — 限速与队列可视化
+
+- [x] 写回队列 pending/failed/conflict；诊断区分上传队列与协议 RTT
+- [x] 批量小文件保存走写回，Flush/Close 立即返回
+- [x] 写回上传带宽上限（`WritebackBytesPerSecond` / 设置页）
+
+## Iter 66 — 一条命令安装服务端
+
+- [x] `scripts/install-server.sh` / `scripts/install-server.ps1` 产出二进制、配置、生成 token、health URL
+- [x] Linux systemd 与 Windows nssm 说明
+
+## Iter 67 — 工作区 ACL 与只读协作者
+
+- [x] 服务端按令牌授权；只读令牌不能 Create
+- [x] `/status` 的 `mounts` 显示谁挂了哪个根路径
+
+## Iter 68 — 企业向收口（可选）
+
+- [x] 短期证书或 SSO 换 token
+- [x] 静默安装 MSI、策略限制盘符
+- [x] 本机 mTLS 客户端证书兑换集成测试
+
 

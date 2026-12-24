@@ -1,6 +1,9 @@
 package windows
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalizeMountPath(t *testing.T) {
 	tests := []struct {
@@ -48,5 +51,27 @@ func TestNormalizeMountPathPreservesSpaces(t *testing.T) {
 func TestJoinMountPath(t *testing.T) {
 	if got := JoinMountPath(`/src`, `pkg\\main.go`); got != "/src/pkg/main.go" {
 		t.Fatalf("JoinMountPath() = %q, want %q", got, "/src/pkg/main.go")
+	}
+}
+
+func TestDriveRootAndFileURLAreLocalNotUNC(t *testing.T) {
+	if got := DriveRoot("V"); got != `V:\` {
+		t.Fatalf("DriveRoot(V) = %q", got)
+	}
+	if got := DriveRoot("v:\\"); got != `V:\` {
+		t.Fatalf("DriveRoot(v:\\) = %q", got)
+	}
+	if got := DriveRoot(""); got != "" {
+		t.Fatalf("DriveRoot(empty) = %q", got)
+	}
+	url := FileURL("V", "/src/main.go")
+	if url != "file:///V:/src/main.go" {
+		t.Fatalf("FileURL() = %q", url)
+	}
+	if got := FileURL("V", "/"); got != "file:///V:/" {
+		t.Fatalf("FileURL(root) = %q", got)
+	}
+	if strings.Contains(url, `\\`) || strings.HasPrefix(DriveRoot("V"), `\\`) {
+		t.Fatal("drive letter helpers produced a UNC path")
 	}
 }

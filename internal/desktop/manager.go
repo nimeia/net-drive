@@ -14,12 +14,18 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"developer-mount/internal/clientcore"
+	"developer-mount/internal/climount"
+	"developer-mount/internal/mountcore"
+	"developer-mount/internal/protocol"
 	"developer-mount/internal/schedule"
+	"developer-mount/internal/wincred"
+	"developer-mount/internal/winpolicy"
 )
 
 const (
@@ -34,6 +40,7 @@ var (
 	lookupWinFsp              = winFspPath
 	lookupDriveFree           = driveAvailable
 	lookupMountPoint          = mountPointExists
+	loadDrivePolicy           = winpolicy.Load
 )
 
 type WorkspaceConfig struct {
@@ -47,6 +54,7 @@ type WorkspaceConfig struct {
 	TLSInsecure      bool   `json:"tlsInsecure,omitempty"`
 	Drive            string `json:"drive"`
 	ReadOnly         bool   `json:"readOnly"`
+	NetworkVolume    bool   `json:"networkVolume,omitempty"`
 	ClientInstanceID string `json:"clientInstanceId,omitempty"`
 	ScheduleAddr     string `json:"scheduleAddr,omitempty"`
 	WorkspaceID      string `json:"workspaceId,omitempty"`
@@ -54,63 +62,89 @@ type WorkspaceConfig struct {
 }
 
 type CheckResult struct {
-	OK              bool   `json:"ok"`
-	ServerReachable bool   `json:"serverReachable"`
-	Authenticated   bool   `json:"authenticated"`
-	WorkspaceReady  bool   `json:"workspaceReady"`
-	WinFspReady     bool   `json:"winFspReady"`
-	DriveAvailable  bool   `json:"driveAvailable"`
-	ServerName      string `json:"serverName"`
-	ServerVersion   string `json:"serverVersion"`
-	ProtocolVersion uint8  `json:"protocolVersion"`
-	TLSVersion      string `json:"tlsVersion"`
-	LatencyMS       int64  `json:"latencyMs"`
-	Message         string `json:"message"`
-	failure         *ConnectionFailure
+	OK               bool                       `json:"ok"`
+	ServerReachable  bool                       `json:"serverReachable"`
+	Authenticated    bool                       `json:"authenticated"`
+	WorkspaceReady   bool                       `json:"workspaceReady"`
+	WinFspReady      bool                       `json:"winFspReady"`
+	DriveAvailable   bool                       `json:"driveAvailable"`
+	ServerName       string                     `json:"serverName"`
+	ServerVersion    string                     `json:"serverVersion"`
+	ProtocolVersion  uint8                      `json:"protocolVersion"`
+	TLSVersion       string                     `json:"tlsVersion"`
+	LatencyMS        int64                      `json:"latencyMs"`
+	Message          string                     `json:"message"`
+	WorkspaceProfile *protocol.WorkspaceProfile `json:"workspaceProfile,omitempty"`
+	Git              *protocol.GitHint          `json:"git,omitempty"`
+	failure          *ConnectionFailure
 }
 
 type MountStatus struct {
-	State       string                 `json:"state"`
-	Workspace   WorkspaceConfig        `json:"workspace"`
-	Route       *schedule.RouteQuality `json:"route,omitempty"`
-	Failure     *ConnectionFailure     `json:"failure,omitempty"`
-	StartedAt   string                 `json:"startedAt,omitempty"`
-	LastError   string                 `json:"lastError,omitempty"`
-	WinFspReady bool                   `json:"winFspReady"`
-	Logs        []string               `json:"logs,omitempty"`
+	State         string                        `json:"state"`
+	Workspace     WorkspaceConfig               `json:"workspace"`
+	Route         *schedule.RouteQuality        `json:"route,omitempty"`
+	Failure       *ConnectionFailure            `json:"failure,omitempty"`
+	StartedAt     string                        `json:"startedAt,omitempty"`
+	LastError     string                        `json:"lastError,omitempty"`
+	WinFspReady   bool                          `json:"winFspReady"`
+	Logs          []string                      `json:"logs,omitempty"`
+	Writeback     []mountcore.WritebackSnapshot `json:"writeback,omitempty"`
+	ProtocolRTTMS int64                         `json:"protocolRttMs,omitempty"`
 }
 
 type Preferences struct {
-	LaunchAtLogin  bool `json:"launchAtLogin"`
-	MinimizeToTray bool `json:"minimizeToTray"`
-	Notifications  bool `json:"notifications"`
-	AutoReconnect  bool `json:"autoReconnect"`
-	VerifyTLS      bool `json:"verifyTLS"`
-	WatchWorkspace bool `json:"watchWorkspace"`
-	AuditLog       bool `json:"auditLog"`
-	ReadOnly       bool `json:"readOnly"`
+	LaunchAtLogin           bool     `json:"launchAtLogin"`
+	MinimizeToTray          bool     `json:"minimizeToTray"`
+	Notifications           bool     `json:"notifications"`
+	AutoReconnect           bool     `json:"autoReconnect"`
+	VerifyTLS               bool     `json:"verifyTLS"`
+	WatchWorkspace          bool     `json:"watchWorkspace"`
+	AuditLog                bool     `json:"auditLog"`
+	ReadOnly                bool     `json:"readOnly"`
+	NetworkVolume           bool     `json:"networkVolume"`
+	RememberToken           bool     `json:"rememberToken"`
+	ExtraIgnoreDirs         []string `json:"extraIgnoreDirs,omitempty"`
+	WritebackBytesPerSecond int64    `json:"writebackBytesPerSecond,omitempty"`
+}
+
+type storedSettings struct {
+	Preferences
+	LastWorkspace WorkspaceConfig `json:"lastWorkspace,omitempty"`
+}
+
+type tokenStore interface {
+	Put(string) error
+	Get() (string, bool, error)
+	Delete() error
 }
 
 type Manager struct {
-	mu              sync.Mutex
-	mountBinary     string
-	cmd             *exec.Cmd
-	stopPipe        io.WriteCloser
-	done            chan struct{}
-	state           string
-	stopping        bool
-	workspace       WorkspaceConfig
-	startedAt       time.Time
-	lastError       string
-	failure         *ConnectionFailure
-	attempt         uint64
-	logs            []string
-	sensitiveValues []string
-	preferences     Preferences
-	preferencePath  string
-	tunnel          *schedule.Endpoint
-	checked         *scheduledCheck
-	extraEnv        []string
+	mu               sync.Mutex
+	mountBinary      string
+	cmd              *exec.Cmd
+	stopPipe         io.WriteCloser
+	done             chan struct{}
+	state            string
+	stopping         bool
+	workspace        WorkspaceConfig
+	startedAt        time.Time
+	lastError        string
+	failure          *ConnectionFailure
+	attempt          uint64
+	logs             []string
+	sensitiveValues  []string
+	preferences      Preferences
+	preferencePath   string
+	tunnel           *schedule.Endpoint
+	checked          *scheduledCheck
+	extraEnv         []string
+	writebackDir     string
+	lastWorkspace    WorkspaceConfig
+	tokens           tokenStore
+	statusPath       string
+	protocolRTTMS    int64
+	workspaceProfile *protocol.WorkspaceProfile
+	remoteGit        *protocol.GitHint
 }
 
 // Only the next mount may skip a duplicate wizard check. Never retain the
@@ -153,6 +187,8 @@ func NewManager(mountBinary string) *Manager {
 		preferences: defaultPreferences(),
 	}
 	manager.preferencePath = defaultPreferencePath()
+	manager.tokens = wincred.New("DeveloperMount/workspace-token")
+	manager.statusPath = climount.DefaultStatusPath()
 	manager.loadPreferences()
 	return manager
 }
@@ -185,9 +221,10 @@ func (m *Manager) loadPreferences() {
 	if err != nil {
 		return
 	}
-	var preferences Preferences
-	if json.Unmarshal(data, &preferences) == nil {
-		m.preferences = preferences
+	var stored storedSettings
+	if json.Unmarshal(data, &stored) == nil {
+		m.preferences = stored.Preferences
+		m.lastWorkspace = stored.LastWorkspace
 	}
 }
 
@@ -219,7 +256,14 @@ func (m *Manager) SavePreferences(preferences Preferences) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("创建设置目录: %w", err)
 	}
-	data, err := json.MarshalIndent(preferences, "", "  ")
+	if !preferences.RememberToken && m.tokens != nil {
+		_ = m.tokens.Delete()
+	}
+	m.mu.Lock()
+	last := m.lastWorkspace
+	m.mu.Unlock()
+	stored := storedSettings{Preferences: preferences, LastWorkspace: last}
+	data, err := json.MarshalIndent(stored, "", "  ")
 	if err != nil {
 		return fmt.Errorf("编码设置: %w", err)
 	}
@@ -261,6 +305,9 @@ func checkLocal(config WorkspaceConfig) (CheckResult, error) {
 	}
 	if err := validateWorkspace(config); err != nil {
 		return result.failed("local", "invalid_config", err)
+	}
+	if err := loadDrivePolicy().Check(config.Drive); err != nil {
+		return result.failed("local", "drive_policy", err)
 	}
 	if !result.WinFspReady {
 		return result.failed("local", "winfsp_missing", errors.New("未检测到 WinFsp，请先安装 WinFsp 2.x"))
@@ -317,8 +364,14 @@ func (m *Manager) checkRemote(config WorkspaceConfig, result CheckResult) (out C
 	result.ServerName = hello.ServerName
 	result.ServerVersion = hello.ServerVersion
 	result.ProtocolVersion = hello.SelectedProtocolVersion
+	result.WorkspaceProfile = hello.WorkspaceProfile
+	result.Git = hello.Git
+	m.mu.Lock()
+	m.workspaceProfile = hello.WorkspaceProfile
+	m.remoteGit = hello.Git
+	m.mu.Unlock()
 
-	auth, err := client.Auth(config.Token)
+	auth, err := client.Authenticate(config.Token)
 	if err != nil {
 		return result.failed("auth", "auth_failed", fmt.Errorf("身份验证失败: %w", err))
 	}
@@ -347,6 +400,9 @@ func (m *Manager) checkRemote(config WorkspaceConfig, result CheckResult) (out C
 	}
 	result.OK = true
 	result.Message = "连接、身份、WinFsp 与盘符检查均已通过"
+	m.mu.Lock()
+	m.protocolRTTMS = result.LatencyMS
+	m.mu.Unlock()
 	return result, nil
 }
 
@@ -393,7 +449,9 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 		m.mu.Unlock()
 		return m.Status(), errors.New("已有工作区正在挂载")
 	}
-	args := mountCommandArgs(config, dialAddr)
+	config.NetworkVolume = m.preferences.NetworkVolume
+	writebackDir := writebackDirFor(config)
+	args := append(mountCommandArgs(config, dialAddr, writebackDir), extraMountFlags(m.preferences)...)
 	command := exec.Command(binary, args...)
 	command.Env = append(os.Environ(), "DEVMOUNT_AUTH_TOKEN="+config.Token, "DEVMOUNT_STOP_ON_STDIN_CLOSE=1")
 	if len(m.extraEnv) > 0 {
@@ -421,6 +479,7 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 	m.lastError = ""
 	m.logs = nil
 	m.stopping = false
+	m.writebackDir = writebackDir
 	// Redact the longer value first if one credential contains the other.
 	secrets := []string{config.Token, config.RelayCredential}
 	if len(secrets[1]) > len(secrets[0]) {
@@ -470,7 +529,17 @@ func (m *Manager) Mount(config WorkspaceConfig) (MountStatus, error) {
 				if m.cmd == command && !m.stopping {
 					m.state = "mounted"
 				}
+				remember := m.preferences.RememberToken
+				m.lastWorkspace = sanitizeWorkspace(config)
 				m.mu.Unlock()
+				if remember && m.tokens != nil && config.Token != "" {
+					_ = m.tokens.Put(config.Token)
+				}
+				if !remember && m.tokens != nil {
+					_ = m.tokens.Delete()
+				}
+				_ = m.writeStoredSettings()
+				m.writeCLIStatus()
 				return m.Status(), nil
 			}
 		case <-deadline.C:
@@ -506,6 +575,7 @@ func (m *Manager) Unmount() (MountStatus, error) {
 	if err == nil && status.State == "error" {
 		err = errors.New(status.LastError)
 	}
+	m.writeCLIStatus()
 	return status, err
 }
 
@@ -548,6 +618,7 @@ func (m *Manager) Status() MountStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	logs := append([]string(nil), m.logs...)
+	writebackDir := m.writebackDir
 	status := MountStatus{
 		State:       m.state,
 		Workspace:   m.workspace,
@@ -565,7 +636,92 @@ func (m *Manager) Status() MountStatus {
 		quality := m.tunnel.Quality()
 		status.Route = &quality
 	}
+	status.Writeback = mountcore.ReadWritebackStatus(writebackDir)
+	status.ProtocolRTTMS = m.protocolRTTMS
 	return status
+}
+
+func (m *Manager) writeStoredSettings() error {
+	m.mu.Lock()
+	preferences := m.preferences
+	last := m.lastWorkspace
+	path := m.preferencePath
+	m.mu.Unlock()
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(storedSettings{Preferences: preferences, LastWorkspace: last}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o600)
+}
+
+func (m *Manager) writeCLIStatus() {
+	m.writeCLIStatusFrom(m.Status())
+}
+
+func (m *Manager) writeCLIStatusFrom(status MountStatus) {
+	path := m.statusPath
+	if path == "" {
+		return
+	}
+	file := climount.StatusFile{
+		State:       status.State,
+		Drive:       status.Workspace.Drive,
+		Address:     status.Workspace.Address,
+		Workspace:   status.Workspace.Workspace,
+		LastError:   status.LastError,
+		WinFspReady: status.WinFspReady,
+	}
+	if status.State == "unmounted" && status.LastError == "" {
+		file.State = "idle"
+	}
+	if status.Failure != nil {
+		file.FailureReason = status.Failure.Reason
+		file.FailureStage = status.Failure.Stage
+	}
+	if m.cmd != nil && m.cmd.Process != nil {
+		file.PID = m.cmd.Process.Pid
+	}
+	_ = climount.WriteStatus(path, file)
+}
+
+func (m *Manager) TryAutoMount() (MountStatus, error) {
+	m.mu.Lock()
+	remember := m.preferences.RememberToken
+	last := m.lastWorkspace
+	m.mu.Unlock()
+	if !remember {
+		return m.Status(), nil
+	}
+	if last.Address == "" {
+		return m.Status(), nil
+	}
+	token := ""
+	if m.tokens != nil {
+		got, ok, err := m.tokens.Get()
+		if err != nil {
+			return m.mountFailure(0, newFailure("auth", "auth_failed"), err)
+		}
+		if ok {
+			token = got
+		}
+	}
+	if token == "" {
+		return m.Status(), nil
+	}
+	last.Token = token
+	return m.Mount(last)
+}
+
+func (m *Manager) LastWorkspace() WorkspaceConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastWorkspace
 }
 
 func (m *Manager) Shutdown() {
@@ -588,7 +744,7 @@ func (m *Manager) waitForProcess(command *exec.Cmd, done chan struct{}) {
 		} else {
 			m.state = "error"
 			if m.failure == nil {
-				m.failure = newFailure("mount", "mount_exited")
+				m.failure = newFailure("mount", mountExitReason(m.logs))
 			}
 			if endpoint != nil {
 				m.failure.History = endpoint.Quality().History
@@ -698,9 +854,38 @@ func normalizeWorkspace(config WorkspaceConfig) WorkspaceConfig {
 		config.Workspace = "/"
 	}
 	if config.Drive == "" {
-		config.Drive = defaultDrive
+		policy := loadDrivePolicy()
+		if policy.Forced != "" {
+			config.Drive = policy.Forced
+		} else if letters := policy.Letters(); len(letters) > 0 {
+			config.Drive = letters[0]
+		} else {
+			config.Drive = defaultDrive
+		}
 	}
 	return config
+}
+
+func (m *Manager) DrivePolicy() winpolicy.DrivePolicy {
+	return loadDrivePolicy()
+}
+
+func (m *Manager) WorkspaceProfile() protocol.WorkspaceProfile {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.workspaceProfile != nil {
+		return *m.workspaceProfile
+	}
+	return protocol.WorkspaceProfile{
+		IgnoreDirs: []string{"node_modules", "dist", "build", "target", ".venv", "__pycache__"},
+		HotDirs:    []string{".git", ".vscode", "src", "cmd", "internal"},
+	}
+}
+
+func (m *Manager) RemoteGit() *protocol.GitHint {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.remoteGit
 }
 
 func sanitizeWorkspace(config WorkspaceConfig) WorkspaceConfig {
@@ -736,7 +921,25 @@ func validateWorkspace(config WorkspaceConfig) error {
 	return nil
 }
 
-func mountCommandArgs(config WorkspaceConfig, dialAddr string) []string {
+func writebackDirFor(config WorkspaceConfig) string {
+	if config.ReadOnly {
+		return ""
+	}
+	return mountcore.WritebackDirFor(config.Address, config.Workspace, config.Drive)
+}
+
+func extraMountFlags(prefs Preferences) []string {
+	var args []string
+	if len(prefs.ExtraIgnoreDirs) > 0 {
+		args = append(args, "-extra-ignore", strings.Join(prefs.ExtraIgnoreDirs, ","))
+	}
+	if prefs.WritebackBytesPerSecond > 0 {
+		args = append(args, "-writeback-bytes-per-second", strconv.FormatInt(prefs.WritebackBytesPerSecond, 10))
+	}
+	return args
+}
+
+func mountCommandArgs(config WorkspaceConfig, dialAddr, writebackDir string) []string {
 	args := []string{
 		"-addr", dialAddr,
 		"-client-instance", "developer-mount-ui",
@@ -745,6 +948,12 @@ func mountCommandArgs(config WorkspaceConfig, dialAddr string) []string {
 	}
 	if config.ReadOnly {
 		args = append(args, "-read-only")
+	}
+	if config.NetworkVolume {
+		args = append(args, "-network-volume")
+	}
+	if writebackDir != "" {
+		args = append(args, "-writeback-dir", writebackDir)
 	}
 	serverName := config.TLSServerName
 	if config.TLS && serverName == "" {
@@ -844,6 +1053,15 @@ func formatTime(value time.Time) string {
 		return ""
 	}
 	return value.Format(time.RFC3339)
+}
+
+func mountExitReason(logs []string) string {
+	for _, line := range logs {
+		if strings.Contains(line, "remount_required") {
+			return "remount_required"
+		}
+	}
+	return "mount_exited"
 }
 
 func cleanProcessError(err error, logs []string) string {

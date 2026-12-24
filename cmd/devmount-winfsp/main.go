@@ -9,7 +9,9 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"developer-mount/internal/clientcore"
 	"developer-mount/internal/materialize"
@@ -39,10 +41,14 @@ func main() {
 	maxEntries := flag.Uint("max-entries", 32, "max directory entries")
 	mountPoint := flag.String("mount-point", "M:", "winfsp mount point (windows only for -op mount)")
 	volumePrefix := flag.String("volume-prefix", "", "optional WinFsp network volume prefix")
+	networkVolume := flag.Bool("network-volume", false, "present as a WinFsp.Net volume for MUP/UNC")
 	localPath := flag.String("local-path", "devmount-local", "local target path for -op materialize")
 	hostBackend := flag.String("host-backend", "", "host backend: empty for Cgofuse, or auto|preflight|dispatcher-v1")
 	diagnosticsPath := flag.String("diagnostics-path", "devmount-diagnostics.zip", "output zip path for -op export-diagnostics")
 	readOnly := flag.Bool("read-only", false, "mount the volume read-only")
+	writebackDir := flag.String("writeback-dir", "", "local write-back cache directory (empty disables)")
+	writebackBPS := flag.Int64("writeback-bytes-per-second", 0, "writeback upload cap in bytes/s (0 unlimited)")
+	extraIgnore := flag.String("extra-ignore", "", "comma-separated extra ignore directory names")
 	flag.Parse()
 	if *op == "selfcheck" || *op == "export-diagnostics" {
 		runDiagnostics(*op, winclient.Config{
@@ -79,8 +85,11 @@ func main() {
 	if _, err := cli.Hello(); err != nil {
 		log.Fatal(err)
 	}
-	if _, err := cli.Auth(*token); err != nil {
+	if _, err := cli.Authenticate(*token); err != nil {
 		log.Fatal(err)
+	}
+	if dirs := parseExtraIgnore(*extraIgnore); len(dirs) > 0 {
+		cli.ExtraIgnoreDirs = dirs
 	}
 	if _, err := cli.CreateSession(*clientInstanceID, 30); err != nil {
 		log.Fatal(err)
@@ -88,7 +97,18 @@ func main() {
 	if _, err := cli.Heartbeat(); err != nil {
 		log.Fatal(err)
 	}
-	mount := mountcore.New(cli, mountcore.Options{RootNodeID: cli.RootNodeID, VolumeName: "devmount", ReadOnly: *readOnly})
+	opts := mountcore.Options{RootNodeID: cli.RootNodeID, VolumeName: "devmount", ReadOnly: *readOnly, NetworkVolume: *networkVolume || *volumePrefix != "", WritebackBytesPerSecond: *writebackBPS}
+	if *op == "mount" && !*readOnly {
+		opts.WritebackDir = *writebackDir
+		if opts.WritebackDir == "" {
+			opts.WritebackDir = mountcore.DefaultWritebackDir()
+		}
+	}
+	mount := mountcore.New(cli, opts)
+	defer mount.Stop()
+	if opts.WritebackDir != "" {
+		mount.SetWatchHealthPath(mountcore.WatchHealthPath(opts.WritebackDir))
+	}
 	adapter := adapterpkg.New(mount)
 	callbacks := winfsp.NewCallbacks(adapter)
 	switch *op {
@@ -97,7 +117,7 @@ func main() {
 		if status != winfsp.StatusSuccess {
 			log.Fatalf("GetVolumeInfo status=0x%08x", uint32(status))
 		}
-		fmt.Printf("volume: name=%s readonly=%v case_sensitive=%v max_component=%d\n", info.Name, info.ReadOnly, info.CaseSensitive, info.MaxComponentLength)
+		fmt.Printf("volume: name=%s readonly=%v case_sensitive=%v max_component=%d filesystem=%s device_type=%d remote=%v\n", info.Name, info.ReadOnly, info.CaseSensitive, info.MaxComponentLength, info.FileSystemName, info.DeviceType, info.Remote)
 	case "getattr":
 		info, status := callbacks.GetFileInfo(*path)
 		if status != winfsp.StatusSuccess {
@@ -138,7 +158,10 @@ func main() {
 		}
 		fmt.Printf("materialize: remote=%s local=%s directories=%d files=%d bytes=%d\n", *path, *localPath, stats.Directories, stats.Files, stats.Bytes)
 	case "mount":
-		host := winfsp.NewHost(winfsp.HostConfig{MountPoint: *mountPoint, VolumePrefix: *volumePrefix, Backend: *hostBackend}, adapter)
+		host := winfsp.NewHost(winfsp.HostConfig{MountPoint: *mountPoint, VolumePrefix: *volumePrefix, Backend: *hostBackend, NetworkVolume: *networkVolume}, adapter)
+		mount.SetNotify(func(path string, action uint32) {
+			host.Notify(path, action)
+		})
 		signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
 		ctx, cancel := context.WithCancel(signalCtx)
@@ -153,10 +176,17 @@ func main() {
 		watchErr := make(chan error, 1)
 		go func() {
 			err := cli.MaintainSession(ctx, clientcore.MaintenanceOptions{
-				AuthToken: *token,
+				AuthToken:    *token,
+				StallTimeout: 15 * time.Second,
 				OnRecovered: func(report clientcore.RecoveryReport) error {
 					mount.ApplyRecovery(report)
 					return nil
+				},
+				OnStall: func(d time.Duration) {
+					if d > 0 {
+						log.Printf("remount_required: stall timeout after %s", d)
+						cancel()
+					}
 				},
 			})
 			maintenanceErr <- err
@@ -169,13 +199,21 @@ func main() {
 				InvalidateOnOverflow: true,
 				NodeID:               cli.RootNodeID,
 				Recursive:            true,
+				PushWait:             250 * time.Millisecond,
 				OnEvents: func(events []protocol.WatchEvent) error {
 					mount.InvalidateEvents(events)
 					return nil
 				},
 				OnResync: func(protocol.ResyncResp) error {
 					mount.InvalidateAll()
+					mount.RecordWatchOverflow()
 					return nil
+				},
+				OnHealth: func(health clientcore.WatchHealth) {
+					if health.Degraded {
+						mount.RecordWatchOverflow()
+					}
+					mount.RecordWatchEvents(1, uint64(health.JournalLag), 0)
 				},
 			})
 		}()
@@ -203,6 +241,27 @@ func main() {
 	default:
 		log.Fatalf("unsupported -op %q", *op)
 	}
+}
+
+func parseExtraIgnore(value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	var dirs []string
+	seen := map[string]struct{}{}
+	for _, part := range strings.Split(value, ",") {
+		name := strings.TrimSpace(part)
+		name = strings.Trim(name, `/\`)
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		dirs = append(dirs, name)
+	}
+	return dirs
 }
 
 func runDiagnostics(op string, cfg winclient.Config, diagnosticsPath string) {

@@ -47,7 +47,7 @@ func TestAdapterReadOnlyOperations(t *testing.T) {
 	mount := mountcore.New(adapterFakeClient{}, mountcore.Options{RootNodeID: 1, VolumeName: "workspace", ReadOnly: true})
 	adapter := New(mount)
 	volume := adapter.GetVolumeInfo()
-	if !volume.ReadOnly || volume.Name != "workspace" {
+	if !volume.ReadOnly || volume.Name != "workspace" || volume.Remote || volume.DeviceType != mountcore.DeviceTypeDisk || volume.FileSystemName != mountcore.FileSystemNTFS {
 		t.Fatalf("GetVolumeInfo() = %+v", volume)
 	}
 	openResult, err := adapter.Open(`/file.txt`)

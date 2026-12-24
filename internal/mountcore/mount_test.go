@@ -3,6 +3,7 @@ package mountcore
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 )
 
 type fakeClient struct {
+	mu                sync.Mutex
 	nodes             map[uint64]protocol.NodeInfo
 	children          map[uint64][]protocol.DirEntry
 	lookupCount       int
@@ -35,6 +37,8 @@ func newFakeClient() *fakeClient {
 	return &fakeClient{nodes: nodes, children: children, nextDirCursorID: 100, nextHandleID: 200, fileData: map[uint64][]byte{3: []byte("hello world!"), 4: []byte("readme.md")}, dirCursorToNodeID: map[uint64]uint64{}, handleToNodeID: map[uint64]uint64{}, deleteOnClose: map[uint64]bool{}}
 }
 func (f *fakeClient) Lookup(parentNodeID uint64, name string) (protocol.LookupResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.lookupCount++
 	for _, entry := range f.children[parentNodeID] {
 		if strings.EqualFold(entry.Name, name) {
@@ -44,6 +48,8 @@ func (f *fakeClient) Lookup(parentNodeID uint64, name string) (protocol.LookupRe
 	return protocol.LookupResp{}, fmt.Errorf("%s: not found", protocol.ErrNotFound)
 }
 func (f *fakeClient) GetAttr(nodeID uint64) (protocol.GetAttrResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.getAttrCount++
 	node, ok := f.nodes[nodeID]
 	if !ok {
@@ -52,12 +58,16 @@ func (f *fakeClient) GetAttr(nodeID uint64) (protocol.GetAttrResp, error) {
 	return protocol.GetAttrResp{Entry: node}, nil
 }
 func (f *fakeClient) OpenDir(nodeID uint64) (protocol.OpenDirResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.openDirCount++
 	f.nextDirCursorID++
 	f.dirCursorToNodeID[f.nextDirCursorID] = nodeID
 	return protocol.OpenDirResp{DirCursorID: f.nextDirCursorID}, nil
 }
 func (f *fakeClient) ReadDir(dirCursorID uint64, cookie uint64, maxEntries uint32) (protocol.ReadDirResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.readDirCount++
 	nodeID := f.dirCursorToNodeID[dirCursorID]
 	entries := f.children[nodeID]
@@ -74,16 +84,26 @@ func (f *fakeClient) ReadDir(dirCursorID uint64, cookie uint64, maxEntries uint3
 }
 
 func (f *fakeClient) CloseDir(dirCursorID uint64) (protocol.CloseDirResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	delete(f.dirCursorToNodeID, dirCursorID)
 	return protocol.CloseDirResp{Closed: true}, nil
 }
 func (f *fakeClient) OpenRead(nodeID uint64) (protocol.OpenResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.openReadLocked(nodeID)
+}
+
+func (f *fakeClient) openReadLocked(nodeID uint64) (protocol.OpenResp, error) {
 	f.openReadCount++
 	f.nextHandleID++
 	f.handleToNodeID[f.nextHandleID] = nodeID
 	return protocol.OpenResp{HandleID: f.nextHandleID, Size: f.nodes[nodeID].Size}, nil
 }
 func (f *fakeClient) Read(handleID uint64, offset int64, length uint32) (protocol.ReadResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.readCount++
 	nodeID := f.handleToNodeID[handleID]
 	data := f.fileData[nodeID]
@@ -98,6 +118,8 @@ func (f *fakeClient) Read(handleID uint64, offset int64, length uint32) (protoco
 	return protocol.ReadResp{Data: data[start:end], Offset: offset, EOF: end >= len(data)}, nil
 }
 func (f *fakeClient) CloseHandle(handleID uint64) (protocol.CloseResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.closeHandleCount++
 	f.closedHandles = append(f.closedHandles, handleID)
 	if f.deleteOnClose[handleID] {
@@ -118,18 +140,38 @@ func (f *fakeClient) CloseHandle(handleID uint64) (protocol.CloseResp, error) {
 	return protocol.CloseResp{Closed: true}, nil
 }
 func (f *fakeClient) OpenWrite(nodeID uint64, truncate bool) (protocol.OpenResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if truncate {
 		f.fileData[nodeID] = nil
 		node := f.nodes[nodeID]
 		node.Size = 0
 		f.nodes[nodeID] = node
 	}
-	return f.OpenRead(nodeID)
+	return f.openReadLocked(nodeID)
 }
 func (f *fakeClient) Create(parentNodeID uint64, name string, overwrite bool) (protocol.CreateResp, error) {
-	_ = overwrite
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, entry := range f.children[parentNodeID] {
+		if strings.EqualFold(entry.Name, name) {
+			if !overwrite {
+				return protocol.CreateResp{}, fmt.Errorf("%s: already exists", protocol.ErrAlreadyExists)
+			}
+			node := f.nodes[entry.NodeID]
+			f.fileData[entry.NodeID] = nil
+			node.Size = 0
+			f.nodes[entry.NodeID] = node
+			f.nextHandleID++
+			f.handleToNodeID[f.nextHandleID] = entry.NodeID
+			return protocol.CreateResp{Entry: node, HandleID: f.nextHandleID}, nil
+		}
+	}
 	nodeID := uint64(len(f.nodes) + 1)
-	node := protocol.NodeInfo{NodeID: nodeID, ParentNodeID: parentNodeID, Name: name, FileType: protocol.FileTypeFile}
+	for f.nodes[nodeID].NodeID != 0 {
+		nodeID++
+	}
+	node := protocol.NodeInfo{NodeID: nodeID, ParentNodeID: parentNodeID, Name: name, FileType: protocol.FileTypeFile, Mode: 0644}
 	f.nodes[nodeID] = node
 	f.children[parentNodeID] = append(f.children[parentNodeID], protocol.DirEntry{NodeID: nodeID, Name: name, FileType: protocol.FileTypeFile})
 	f.fileData[nodeID] = nil
@@ -138,6 +180,8 @@ func (f *fakeClient) Create(parentNodeID uint64, name string, overwrite bool) (p
 	return protocol.CreateResp{Entry: node, HandleID: f.nextHandleID}, nil
 }
 func (f *fakeClient) Write(handleID uint64, offset int64, data []byte) (protocol.WriteResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	nodeID := f.handleToNodeID[handleID]
 	current := f.fileData[nodeID]
 	end := int(offset) + len(data)
@@ -152,9 +196,18 @@ func (f *fakeClient) Write(handleID uint64, offset int64, data []byte) (protocol
 	return protocol.WriteResp{BytesWritten: len(data), NewSize: int64(len(current))}, nil
 }
 func (f *fakeClient) Flush(handleID uint64) (protocol.FlushResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if nodeID, ok := f.handleToNodeID[handleID]; ok {
+		node := f.nodes[nodeID]
+		node.ModTime = time.Now().UTC().Format(time.RFC3339Nano)
+		f.nodes[nodeID] = node
+	}
 	return protocol.FlushResp{Flushed: true}, nil
 }
 func (f *fakeClient) Truncate(handleID uint64, size int64) (protocol.TruncateResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	nodeID := f.handleToNodeID[handleID]
 	current := f.fileData[nodeID]
 	if int(size) < len(current) {
@@ -169,11 +222,14 @@ func (f *fakeClient) Truncate(handleID uint64, size int64) (protocol.TruncateRes
 	return protocol.TruncateResp{Size: size}, nil
 }
 func (f *fakeClient) SetDeleteOnClose(handleID uint64, enabled bool) (protocol.SetDeleteOnCloseResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.deleteOnClose[handleID] = enabled
 	return protocol.SetDeleteOnCloseResp{DeleteOnClose: enabled}, nil
 }
 func (f *fakeClient) Rename(srcParentNodeID uint64, srcName string, dstParentNodeID uint64, dstName string, replace bool) (protocol.RenameResp, error) {
-	_ = replace
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var nodeID uint64
 	remaining := f.children[srcParentNodeID][:0]
 	for _, entry := range f.children[srcParentNodeID] {
@@ -184,23 +240,47 @@ func (f *fakeClient) Rename(srcParentNodeID uint64, srcName string, dstParentNod
 		remaining = append(remaining, entry)
 	}
 	f.children[srcParentNodeID] = remaining
+	if replace {
+		dstRemaining := f.children[dstParentNodeID][:0]
+		for _, entry := range f.children[dstParentNodeID] {
+			if strings.EqualFold(entry.Name, dstName) {
+				delete(f.nodes, entry.NodeID)
+				delete(f.fileData, entry.NodeID)
+				continue
+			}
+			dstRemaining = append(dstRemaining, entry)
+		}
+		f.children[dstParentNodeID] = dstRemaining
+	}
 	node := f.nodes[nodeID]
 	node.ParentNodeID = dstParentNodeID
 	node.Name = dstName
 	f.nodes[nodeID] = node
-	f.children[dstParentNodeID] = append(f.children[dstParentNodeID], protocol.DirEntry{NodeID: nodeID, Name: dstName, FileType: node.FileType, Size: node.Size})
+	f.children[dstParentNodeID] = append(f.children[dstParentNodeID], protocol.DirEntry{NodeID: nodeID, Name: dstName, FileType: node.FileType, Size: node.Size, ModTime: node.ModTime})
 	return protocol.RenameResp{Entry: node}, nil
 }
 
 func (f *fakeClient) CreateDirectory(parentNodeID uint64, name string) (protocol.CreateDirResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, entry := range f.children[parentNodeID] {
+		if strings.EqualFold(entry.Name, name) {
+			return protocol.CreateDirResp{}, fmt.Errorf("%s: already exists", protocol.ErrAlreadyExists)
+		}
+	}
 	nodeID := uint64(len(f.nodes) + 1)
-	node := protocol.NodeInfo{NodeID: nodeID, ParentNodeID: parentNodeID, Name: name, FileType: protocol.FileTypeDirectory}
+	for f.nodes[nodeID].NodeID != 0 {
+		nodeID++
+	}
+	node := protocol.NodeInfo{NodeID: nodeID, ParentNodeID: parentNodeID, Name: name, FileType: protocol.FileTypeDirectory, Mode: 0755}
 	f.nodes[nodeID] = node
-	f.children[parentNodeID] = append(f.children[parentNodeID], protocol.DirEntry{NodeID: nodeID, Name: name, FileType: protocol.FileTypeDirectory})
+	f.children[parentNodeID] = append(f.children[parentNodeID], protocol.DirEntry{NodeID: nodeID, Name: name, FileType: protocol.FileTypeDirectory, Mode: 0755})
 	return protocol.CreateDirResp{Entry: node}, nil
 }
 
 func (f *fakeClient) RemoveDirectory(parentNodeID uint64, name string) (protocol.RemoveDirResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	remaining := f.children[parentNodeID][:0]
 	var removed uint64
 	for _, entry := range f.children[parentNodeID] {

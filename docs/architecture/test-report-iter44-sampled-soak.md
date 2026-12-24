@@ -47,6 +47,22 @@ Windows PowerShell:
 ./scripts/run-sampled-soak.ps1
 ```
 
+## 本机回填（2026-12-24）
+
+在本机 Windows 上跑完 `DURATION=3m ./scripts/run-sampled-soak.ps1`。
+
+- duration: 3m0.3s
+- errors: 0
+- watch events: 46539
+- goroutines: first 32, peak 34, last 33
+- heap alloc: first ~1.3MB, peak ~31MB, last ~28MB（进程结束前未回到起点，Iter 45 P2 仍开放）
+- active sessions: 12 → 12
+- handles: peak 5, last 0
+- watch backlog: peak 15, last 0
+- fault log counters: conn_reset 18676 / eof 3894, logged=0
+
+产物：`dist/stress/sampled-soak-report.md`、`dist/stress/sampled-soak-samples.csv`（`dist/` 不入库）。
+
 Dry-run only:
 
 ```bash

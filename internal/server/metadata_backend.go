@@ -85,9 +85,10 @@ type metadataBackend struct {
 	cacheGeneration atomic.Uint64
 	recoveryMu      sync.Mutex
 
-	stats   metadataCacheStats
-	profile workspaceProfile
-	diag    metadataDiagnostics
+	stats        metadataCacheStats
+	profile      workspaceProfile
+	extraIgnores sync.Map
+	diag         metadataDiagnostics
 
 	mu               observedRWMutex
 	nodesByID        map[uint64]nodeRecord
@@ -157,6 +158,41 @@ func (b *metadataBackend) RootNodeID() uint64 { return 1 }
 func (b *metadataBackend) Stats() MetadataCacheStats { return b.stats.snapshot() }
 
 func (b *metadataBackend) Profile() workspaceProfile { return b.profile }
+
+func (b *metadataBackend) AddIgnoreDirs(names []string) {
+	for _, name := range names {
+		name = sanitizeIgnoreDir(name)
+		if name == "" || b.profile.IsHotDir(name) {
+			continue
+		}
+		b.extraIgnores.Store(name, struct{}{})
+	}
+}
+
+func (b *metadataBackend) IsIgnoredDir(name string) bool {
+	if b.profile.IsIgnoredDir(name) {
+		return true
+	}
+	_, ok := b.extraIgnores.Load(name)
+	return ok
+}
+
+func (b *metadataBackend) ProfileInfo() protocol.WorkspaceProfile {
+	info := b.profile.Info()
+	extras := map[string]struct{}{}
+	for _, name := range info.IgnoreDirs {
+		extras[name] = struct{}{}
+	}
+	b.extraIgnores.Range(func(key, _ any) bool {
+		name, ok := key.(string)
+		if ok && name != "" && !b.profile.IsHotDir(name) {
+			extras[name] = struct{}{}
+		}
+		return true
+	})
+	info.IgnoreDirs = sortedSetKeys(extras)
+	return info
+}
 
 func (b *metadataBackend) ObjectCounts() (nodes, handles, cursors int) {
 	b.mu.RLock()
@@ -1965,7 +2001,7 @@ func (b *metadataBackend) SnapshotSubtree(nodeID uint64, recursive bool) ([]prot
 			return err
 		}
 		for _, dirEntry := range dirEntries {
-			if dirEntry.Type()&os.ModeSymlink != 0 || dirEntry.IsDir() && b.profile.IsIgnoredDir(dirEntry.Name()) {
+			if dirEntry.Type()&os.ModeSymlink != 0 || dirEntry.IsDir() && b.IsIgnoredDir(dirEntry.Name()) {
 				continue
 			}
 			if len(entries) >= maxSnapshotEntries {

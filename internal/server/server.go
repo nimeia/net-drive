@@ -29,33 +29,41 @@ const (
 )
 
 type Server struct {
-	Addr             string
-	RootPath         string
-	AuthToken        string
-	SessionManager   *SessionManager
-	Backend          *metadataBackend
-	Journal          *journalBroker
-	JournalRetention int
-	Now              func() time.Time
-	StartedAt        time.Time
-	Audit            *AuditLogger
-	Control          *controlObserver
-	Faults           *faultLogObserver
-	TLSConfig        *tls.Config
-	OnServe          func(addr string)
-	WatchInterval    time.Duration
-	WatchMaxEntries  int
-	MaxConnections   int
-	DisableWatch     bool
-	workspaceWatcher *workspaceWatcher
-	running          atomic.Bool
-	activeConns      atomic.Int64
-	totalRequests    atomic.Uint64
-	errorResponses   atomic.Uint64
-	rejectedConns    atomic.Uint64
-	closing          atomic.Bool
-	lnMu             sync.Mutex
-	ln               net.Listener
+	Addr                  string
+	RootPath              string
+	AuthToken             string
+	SessionManager        *SessionManager
+	Backend               *metadataBackend
+	Journal               *journalBroker
+	JournalRetention      int
+	Now                   func() time.Time
+	StartedAt             time.Time
+	Audit                 *AuditLogger
+	Control               *controlObserver
+	Faults                *faultLogObserver
+	TLSConfig             *tls.Config
+	OnServe               func(addr string)
+	WatchInterval         time.Duration
+	WatchMaxEntries       int
+	MaxConnections        int
+	DisableWatch          bool
+	AccessTokens          []AccessToken
+	TokenTTL              time.Duration
+	TokenHMACKey          []byte
+	SsoHMACKey            []byte
+	RequireExchangedToken bool
+	ExtraIgnoreDirs       []string
+	mountsMu              sync.Mutex
+	mounts                map[uint64]MountRecord
+	workspaceWatcher      *workspaceWatcher
+	running               atomic.Bool
+	activeConns           atomic.Int64
+	totalRequests         atomic.Uint64
+	errorResponses        atomic.Uint64
+	rejectedConns         atomic.Uint64
+	closing               atomic.Bool
+	lnMu                  sync.Mutex
+	ln                    net.Listener
 }
 
 type connectionState struct {
@@ -68,6 +76,7 @@ type connectionState struct {
 	serverName    string
 	authFailures  int
 	blocked       bool
+	readOnly      bool
 }
 
 func New(addr string) *Server {
@@ -143,6 +152,7 @@ func (s *Server) Serve(ln net.Listener) error {
 		}
 		s.Backend = backend
 	}
+	s.Backend.AddIgnoreDirs(s.ExtraIgnoreDirs)
 	if root, err := os.OpenRoot(s.Backend.resolvedRoot); err == nil {
 		s.Backend.fileRoot = root
 		defer func() {
@@ -349,14 +359,46 @@ func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header p
 		}
 		state.helloDone = true
 		state.binaryData = slices.Contains(req.Capabilities.Features, protocol.FeatureBinaryData)
+		caps := protocol.DefaultCapabilities()
+		caps.Features = append(append([]string(nil), caps.Features...), protocol.FeatureTokenExchange)
 		resp := protocol.HelloResp{
 			ServerName:              state.serverName,
 			ServerVersion:           state.serverVersion,
 			SelectedProtocolVersion: selected,
 			ServerTime:              protocol.NowRFC3339(s.Now()),
-			Capabilities:            protocol.DefaultCapabilities(),
+			Capabilities:            caps,
+		}
+		if s.Backend != nil {
+			info := s.Backend.ProfileInfo()
+			resp.WorkspaceProfile = &info
+			resp.Git = snapshotGit(s.Backend.rootPath)
 		}
 		s.writeResponse(conn, header, protocol.OpcodeHelloResp, 0, resp)
+	case protocol.OpcodeTokenExchangeReq:
+		op = "token_exchange"
+		if !state.helloDone {
+			failed = true
+			s.writeError(conn, header, protocol.ErrInvalidRequest, "hello required before token exchange", false, nil)
+			return
+		}
+		req, err := transport.DecodePayload[protocol.TokenExchangeReq](payload)
+		if err != nil {
+			failed = true
+			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid token-exchange payload", false, nil)
+			return
+		}
+		resp, err := s.exchangeAssertion(conn, req)
+		if err != nil {
+			failed = true
+			state.authFailures++
+			if state.authFailures >= 5 {
+				state.blocked = true
+			}
+			s.writeError(conn, header, protocol.ErrAuthRequired, err.Error(), false, map[string]any{"operation": "TokenExchange"})
+			return
+		}
+		state.authFailures = 0
+		s.writeResponse(conn, header, protocol.OpcodeTokenExchangeResp, 0, resp)
 	case protocol.OpcodeAuthReq:
 		op = "auth"
 		if !state.helloDone {
@@ -370,7 +412,8 @@ func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header p
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid auth payload", false, nil)
 			return
 		}
-		if req.Scheme != "dev-token" || len(req.Token) > 4096 || !secureTokenEqual(req.Token, s.AuthToken) {
+		granted, ok := s.lookupToken(req.Token)
+		if req.Scheme != "dev-token" || len(req.Token) > 4096 || !ok {
 			failed = true
 			state.authFailures++
 			if state.authFailures >= 5 {
@@ -381,8 +424,13 @@ func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header p
 		}
 		state.authFailures = 0
 		state.authenticated = true
-		state.principalID = "developer"
-		resp := protocol.AuthResp{Authenticated: true, PrincipalID: state.principalID, DisplayName: "Developer", GrantedFeature: protocol.DefaultCapabilities().Features}
+		state.principalID = granted.Principal
+		state.readOnly = granted.ReadOnly
+		display := "Developer"
+		if granted.ReadOnly {
+			display = "Reviewer"
+		}
+		resp := protocol.AuthResp{Authenticated: true, PrincipalID: state.principalID, DisplayName: display, GrantedFeature: protocol.DefaultCapabilities().Features}
 		s.writeResponse(conn, header, protocol.OpcodeAuthResp, 0, resp)
 	case protocol.OpcodeCreateSessionReq:
 		op = "create_session"
@@ -402,6 +450,14 @@ func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header p
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid client instance or mount name", false, nil)
 			return
 		}
+		if len(req.ExtraIgnoreDirs) > 32 {
+			failed = true
+			s.writeError(conn, header, protocol.ErrInvalidRequest, "too many extra ignore directories", false, nil)
+			return
+		}
+		if s.Backend != nil {
+			s.Backend.AddIgnoreDirs(req.ExtraIgnoreDirs)
+		}
 		lease := req.RequestedLeaseSeconds
 		if lease == 0 {
 			lease = 30
@@ -412,6 +468,15 @@ func (s *Server) dispatchControl(conn net.Conn, state *connectionState, header p
 		now := s.Now()
 		session := s.SessionManager.Create(state.principalID, req.ClientInstanceID, lease, now)
 		state.sessionID = session.ID
+		s.recordMount(session.ID, MountRecord{
+			SessionID:        session.ID,
+			Principal:        state.principalID,
+			ClientInstanceID: req.ClientInstanceID,
+			MountName:        req.MountName,
+			RootPath:         s.RootPath,
+			ReadOnly:         state.readOnly,
+			MountedAt:        protocol.NowRFC3339(now),
+		})
 		resp := protocol.CreateSessionResp{SessionID: session.ID, LeaseSeconds: session.LeaseSeconds, ExpiresAt: protocol.NowRFC3339(session.ExpiresAt), State: session.State}
 		s.writeResponse(conn, header, protocol.OpcodeCreateSessionResp, session.ID, resp)
 	case protocol.OpcodeResumeSessionReq:
@@ -547,6 +612,9 @@ func (s *Server) dispatchMetadata(conn net.Conn, header protocol.Header, payload
 		}
 		s.writeResponse(conn, header, protocol.OpcodeReadDirResp, header.SessionID, resp)
 	case protocol.OpcodeRenameReq:
+		if s.denyReadOnly(conn, header) {
+			return
+		}
 		req, err := transport.DecodePayload[protocol.RenameReq](payload)
 		if err != nil {
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid rename payload", false, nil)
@@ -594,6 +662,9 @@ func (s *Server) dispatchMetadata(conn net.Conn, header protocol.Header, payload
 		}
 		s.writeResponse(conn, header, protocol.OpcodeCloseDirResp, header.SessionID, protocol.CloseDirResp{Closed: true})
 	case protocol.OpcodeCreateDirReq:
+		if s.denyReadOnly(conn, header) {
+			return
+		}
 		req, err := transport.DecodePayload[protocol.CreateDirReq](payload)
 		if err != nil {
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid create-dir payload", false, nil)
@@ -608,6 +679,9 @@ func (s *Server) dispatchMetadata(conn net.Conn, header protocol.Header, payload
 		s.appendEvent(protocol.WatchEvent{EventType: protocol.EventCreate, NodeID: entry.NodeID, ParentNodeID: entry.ParentNodeID, Name: entry.Name, Path: filepath.ToSlash(relPath)})
 		s.writeResponse(conn, header, protocol.OpcodeCreateDirResp, header.SessionID, protocol.CreateDirResp{Entry: entry})
 	case protocol.OpcodeRemoveDirReq:
+		if s.denyReadOnly(conn, header) {
+			return
+		}
 		req, err := transport.DecodePayload[protocol.RemoveDirReq](payload)
 		if err != nil {
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid remove-dir payload", false, nil)
@@ -642,6 +716,9 @@ func (s *Server) dispatchData(conn net.Conn, header protocol.Header, payload []b
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid open payload", false, nil)
 			return
 		}
+		if req.Writable && s.denyReadOnly(conn, header) {
+			return
+		}
 		if req.Truncate && !req.Writable {
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "truncate requires writable open", false, nil)
 			return
@@ -658,6 +735,9 @@ func (s *Server) dispatchData(conn net.Conn, header protocol.Header, payload []b
 		}
 		s.writeResponse(conn, header, protocol.OpcodeOpenResp, header.SessionID, protocol.OpenResp{HandleID: handleID, Size: size})
 	case protocol.OpcodeCreateReq:
+		if s.denyReadOnly(conn, header) {
+			return
+		}
 		req, err := transport.DecodePayload[protocol.CreateReq](payload)
 		if err != nil {
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid create payload", false, nil)
@@ -688,6 +768,9 @@ func (s *Server) dispatchData(conn net.Conn, header protocol.Header, payload []b
 		}
 		s.writeResponse(conn, header, protocol.OpcodeReadResp, header.SessionID, protocol.ReadResp{Data: data, EOF: eof, Offset: req.Offset})
 	case protocol.OpcodeWriteReq:
+		if s.denyReadOnly(conn, header) {
+			return
+		}
 		req, err := transport.DecodeWriteRequest(header, payload)
 		if err != nil {
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid write payload", false, nil)
@@ -720,6 +803,9 @@ func (s *Server) dispatchData(conn net.Conn, header protocol.Header, payload []b
 		}
 		s.writeResponse(conn, header, protocol.OpcodeFlushResp, header.SessionID, protocol.FlushResp{Flushed: true})
 	case protocol.OpcodeTruncateReq:
+		if s.denyReadOnly(conn, header) {
+			return
+		}
 		req, err := transport.DecodePayload[protocol.TruncateReq](payload)
 		if err != nil {
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid truncate payload", false, nil)
@@ -744,6 +830,9 @@ func (s *Server) dispatchData(conn net.Conn, header protocol.Header, payload []b
 		}
 		s.writeResponse(conn, header, protocol.OpcodeTruncateResp, header.SessionID, protocol.TruncateResp{Size: size})
 	case protocol.OpcodeSetDeleteOnCloseReq:
+		if s.denyReadOnly(conn, header) {
+			return
+		}
 		req, err := transport.DecodePayload[protocol.SetDeleteOnCloseReq](payload)
 		if err != nil {
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "invalid delete-on-close payload", false, nil)
@@ -799,7 +888,16 @@ func (s *Server) dispatchEvents(conn net.Conn, header protocol.Header, payload [
 			s.writeError(conn, header, protocol.ErrInvalidRequest, "max_events exceeds limit", false, nil)
 			return
 		}
-		resp, err := s.Journal.PollForSession(header.SessionID, req.WatchID, req.AfterSeq, req.MaxEvents)
+		wait := time.Duration(req.WaitMS) * time.Millisecond
+		if wait > 30*time.Second {
+			wait = 30 * time.Second
+		}
+		var resp protocol.PollEventsResp
+		if wait > 0 {
+			resp, err = s.Journal.PollWait(header.SessionID, req.WatchID, req.AfterSeq, req.MaxEvents, wait)
+		} else {
+			resp, err = s.Journal.PollForSession(header.SessionID, req.WatchID, req.AfterSeq, req.MaxEvents)
+		}
 		if err != nil {
 			s.writeWatchError(conn, header, err)
 			return

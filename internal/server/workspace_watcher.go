@@ -171,7 +171,7 @@ func (w *workspaceWatcher) ignoredParent(path string) bool {
 		if !ok {
 			return false
 		}
-		if w.backend.profile.IsIgnoredDir(parent) {
+		if w.backend.IsIgnoredDir(parent) {
 			return true
 		}
 		path = rest
@@ -210,7 +210,7 @@ func (w *workspaceWatcher) applyChangedPath(path string) bool {
 		}
 		return false
 	}
-	if info.IsDir() && w.backend.profile.IsIgnoredDir(info.Name()) {
+	if info.IsDir() && w.backend.IsIgnoredDir(info.Name()) {
 		return known
 	}
 	if info.IsDir() != previous.isDir {
@@ -328,7 +328,7 @@ func (w *workspaceWatcher) refreshSnapshotSubtreeLocked(path string) {
 			}
 			return nil
 		}
-		if candidate != root && entry.IsDir() && w.backend.profile.IsIgnoredDir(entry.Name()) {
+		if candidate != root && entry.IsDir() && w.backend.IsIgnoredDir(entry.Name()) {
 			return filepath.SkipDir
 		}
 		info, err := entry.Info()
@@ -389,7 +389,7 @@ func (w *workspaceWatcher) walkWorkspace() (map[string]workspaceEntrySignature, 
 			}
 			return nil
 		}
-		if entry.IsDir() && w.backend.profile.IsIgnoredDir(entry.Name()) {
+		if entry.IsDir() && w.backend.IsIgnoredDir(entry.Name()) {
 			return filepath.SkipDir
 		}
 		if len(result) >= w.maxEntries {
@@ -457,7 +457,7 @@ func (w *workspaceWatcher) refreshSnapshotPathLocked(path string) bool {
 		return false
 	}
 	info, err := os.Lstat(filepath.Join(w.backend.rootPath, filepath.FromSlash(path)))
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() && w.backend.profile.IsIgnoredDir(info.Name()) {
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() && w.backend.IsIgnoredDir(info.Name()) {
 		w.removeSnapshotPathLocked(path)
 		return false
 	}

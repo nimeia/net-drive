@@ -15,6 +15,7 @@ const issues = {
   invalid_config: ["连接设置不完整", "请重新打开连接向导，核对地址和必填项。"],
   winfsp_missing: ["未检测到 WinFsp", "请安装 WinFsp 2.x，再重新打开 Developer Mount。"],
   drive_busy: ["盘符已占用", "请在连接向导中选择其他可用盘符。"],
+  drive_policy: ["盘符被策略限制", "当前设备只允许使用管理员指定的盘符。请改选允许的盘符，或联系管理员。"],
   tls_config: ["TLS 配置不可用", "请核对 CA 证书路径和服务器名称。"],
   tls_failed: ["TLS 握手失败", "请核对服务器名称、证书有效期和签发机构。"],
   handshake_failed: ["协议握手失败", "请确认连接的是文件服务端口，并检查两端的协议版本。"],
@@ -24,6 +25,7 @@ const issues = {
   mount_start_failed: ["挂载程序无法启动", "请检查本机安装与运行权限。"],
   mount_timeout: ["等待挂载超时", "请检查 WinFsp 运行状态和可用盘符，再重新挂载。"],
   mount_exited: ["挂载程序已退出", "请确认文件服务和 WinFsp 可用，再重新挂载。"],
+  remount_required: ["需要重新挂载", "断线时间过长，卷已卸载。请重新连接工作区。"],
 };
 
 const stages = { local: "本机检查", schedule: "调度", connect: "连接", tls: "TLS", protocol: "协议", auth: "认证", session: "会话", workspace: "工作区", mount: "挂载" };
@@ -144,6 +146,70 @@ export function newRouteEvents(previous, current) {
   const last = previous.events[0]?.id;
   const index = current.events.findIndex((event) => event.id === last);
   return index < 0 ? current.events : current.events.slice(0, index);
+}
+
+function writebackEvent(entry) {
+  const path = entry.path || "/";
+  const now = clockTime(new Date().toISOString());
+  switch (entry.state) {
+    case "failed":
+      return { id: `wb-${path}-failed`, kind: "failed", title: "上传失败", detail: `${path} · ${entry.error || "远端写入失败"}`, time: now };
+    case "conflict":
+      return { id: `wb-${path}-conflict`, kind: "conflict", title: "上传冲突", detail: `${path} · 远端文件已变更，未覆盖`, time: now };
+    case "pending":
+    case "uploading":
+    case "dirty":
+      return { id: `wb-${path}-pending`, kind: "pending", title: "文件待上传", detail: `${path} · ${entry.size ?? 0} 字节`, time: now };
+    default:
+      return null;
+  }
+}
+
+export function newWritebackEvents(previous, current) {
+  const prev = new Map((previous ?? []).map((entry) => [entry.path, entry]));
+  const next = current ?? [];
+  const events = [];
+  const seen = new Set();
+  for (const entry of next) {
+    seen.add(entry.path);
+    const before = prev.get(entry.path);
+    if (before && before.state === entry.state && (before.error ?? "") === (entry.error ?? "")) {
+      continue;
+    }
+    const event = writebackEvent(entry);
+    if (event) events.push(event);
+  }
+  for (const [path, before] of prev) {
+    if (seen.has(path)) continue;
+    if (["pending", "uploading", "failed"].includes(before.state)) {
+      events.push({
+        id: `wb-${path}-uploaded`,
+        kind: "uploaded",
+        title: "已上传到远端",
+        detail: path,
+        time: clockTime(new Date().toISOString()),
+      });
+    }
+  }
+  return events;
+}
+
+export function writebackSummary(entries) {
+  const list = entries ?? [];
+  let pending = 0;
+  let failed = 0;
+  let conflict = 0;
+  for (const entry of list) {
+    if (entry.state === "failed") failed += 1;
+    else if (entry.state === "conflict") conflict += 1;
+    else if (entry.state === "pending" || entry.state === "uploading" || entry.state === "dirty") pending += 1;
+  }
+  if (!pending && !failed && !conflict) return "";
+  const parts = [];
+  if (pending) parts.push(`待上传 ${pending}`);
+  if (failed) parts.push(`失败 ${failed}`);
+  if (conflict) parts.push(`冲突 ${conflict}`);
+  return parts.join(" · ");
 }
 
 export function diagnosis(state, winFspReady, route, failure) {

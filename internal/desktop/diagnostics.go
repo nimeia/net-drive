@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"developer-mount/internal/buildinfo"
+	"developer-mount/internal/mountcore"
+	"developer-mount/internal/protocol"
 	"developer-mount/internal/schedule"
 )
 
@@ -31,23 +33,48 @@ type DiagnosticStatus struct {
 }
 
 type DiagnosticMount struct {
-	Scheduled   bool `json:"scheduled"`
-	TLS         bool `json:"tls"`
-	TLSInsecure bool `json:"tlsInsecure"`
-	ReadOnly    bool `json:"readOnly"`
+	Scheduled         bool                   `json:"scheduled"`
+	TLS               bool                   `json:"tls"`
+	TLSInsecure       bool                   `json:"tlsInsecure"`
+	ReadOnly          bool                   `json:"readOnly"`
+	NetworkVolume     bool                   `json:"networkVolume"`
+	WritebackPending  int                    `json:"writebackPending,omitempty"`
+	WritebackFailed   int                    `json:"writebackFailed,omitempty"`
+	WritebackConflict int                    `json:"writebackConflict,omitempty"`
+	ProtocolRTTMS     int64                  `json:"protocolRttMs,omitempty"`
+	Watch             *mountcore.WatchHealth `json:"watch,omitempty"`
+	Git               *protocol.GitHint      `json:"git,omitempty"`
 }
 
 func (m *Manager) Diagnostics() Diagnostics {
 	s := m.Status()
+	m.mu.Lock()
+	writebackDir := m.writebackDir
+	rtt := m.protocolRTTMS
+	m.mu.Unlock()
 	status := DiagnosticStatus{State: s.State, WinFspReady: s.WinFspReady, Route: s.Route, Failure: s.Failure}
 	// A failed wizard check may refer to a different workspace from the
 	// last mount. Report configuration flags only for a running mount.
 	if s.State == "mounted" || s.State == "connecting" || s.State == "unmounting" {
 		status.StartedAt = s.StartedAt
+		pending, failed, conflict := writebackCounts(s.Writeback)
+		health := mountcore.ReadWatchHealth(mountcore.WatchHealthPath(writebackDir))
+		var watch *mountcore.WatchHealth
+		if health.LastEventAt != "" || health.OverflowCount > 0 || health.Degraded {
+			copied := health
+			watch = &copied
+		}
 		status.Mount = &DiagnosticMount{
 			Scheduled: usesSchedule(s.Workspace), TLS: s.Workspace.TLS,
-			TLSInsecure: s.Workspace.TLS && s.Workspace.TLSInsecure,
-			ReadOnly:    s.Workspace.ReadOnly,
+			TLSInsecure:       s.Workspace.TLS && s.Workspace.TLSInsecure,
+			ReadOnly:          s.Workspace.ReadOnly,
+			NetworkVolume:     s.Workspace.NetworkVolume,
+			WritebackPending:  pending,
+			WritebackFailed:   failed,
+			WritebackConflict: conflict,
+			ProtocolRTTMS:     rtt,
+			Watch:             watch,
+			Git:               m.RemoteGit(),
 		}
 	}
 	return Diagnostics{
@@ -60,4 +87,18 @@ func (m *Manager) Diagnostics() Diagnostics {
 		Arch:             runtime.GOARCH,
 		CheckedAt:        time.Now().Format(time.RFC3339),
 	}
+}
+
+func writebackCounts(entries []mountcore.WritebackSnapshot) (pending, failed, conflict int) {
+	for _, entry := range entries {
+		switch entry.State {
+		case mountcore.WritebackPending, mountcore.WritebackUploading, mountcore.WritebackDirty:
+			pending++
+		case mountcore.WritebackFailed:
+			failed++
+		case mountcore.WritebackConflict:
+			conflict++
+		}
+	}
+	return
 }

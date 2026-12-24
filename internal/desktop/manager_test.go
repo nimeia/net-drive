@@ -5,9 +5,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"developer-mount/internal/wincred"
 )
 
 func TestNormalizeWorkspaceDefaults(t *testing.T) {
@@ -129,6 +132,7 @@ func TestSavePreferencesPersistsJSON(t *testing.T) {
 	preferences := defaultPreferences()
 	preferences.LaunchAtLogin = true
 	preferences.ReadOnly = true
+	preferences.NetworkVolume = true
 
 	if err := manager.SavePreferences(preferences); err != nil {
 		t.Fatalf("SavePreferences() error = %v", err)
@@ -141,7 +145,7 @@ func TestSavePreferencesPersistsJSON(t *testing.T) {
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatalf("Unmarshal() error = %v", err)
 	}
-	if decoded != preferences {
+	if !reflect.DeepEqual(decoded, preferences) {
 		t.Fatalf("decoded preferences = %#v, want %#v", decoded, preferences)
 	}
 }
@@ -164,6 +168,91 @@ func TestReconcileLaunchAtLoginUsesPersistedPreference(t *testing.T) {
 	}
 	if !called || !enabled {
 		t.Fatalf("applyLaunchAtLoginSetting called = %v, enabled = %v; want true, true", called, enabled)
+	}
+}
+
+func TestMountCommandArgsIncludeWritebackDir(t *testing.T) {
+	args := mountCommandArgs(WorkspaceConfig{Drive: "V", Address: "127.0.0.1:17890", Workspace: "/ws"}, "127.0.0.1:1", writebackDirFor(WorkspaceConfig{Drive: "V", Address: "127.0.0.1:17890", Workspace: "/ws"}))
+	found := false
+	for i, arg := range args {
+		if arg == "-writeback-dir" && i+1 < len(args) && args[i+1] != "" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("writable mount args missing -writeback-dir: %v", args)
+	}
+	ro := mountCommandArgs(WorkspaceConfig{Drive: "V", Address: "127.0.0.1:17890", ReadOnly: true}, "127.0.0.1:1", writebackDirFor(WorkspaceConfig{Drive: "V", ReadOnly: true}))
+	for _, arg := range ro {
+		if arg == "-writeback-dir" {
+			t.Fatal("read-only mount passed -writeback-dir")
+		}
+		if arg == "-network-volume" {
+			t.Fatal("default disk mount passed -network-volume")
+		}
+	}
+}
+
+func TestExtraMountFlagsIncludeIgnoreAndBandwidth(t *testing.T) {
+	args := extraMountFlags(Preferences{ExtraIgnoreDirs: []string{"vendor", "coverage"}, WritebackBytesPerSecond: 512 << 10})
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "-extra-ignore vendor,coverage") {
+		t.Fatalf("args missing extra ignore: %v", args)
+	}
+	if !strings.Contains(joined, "-writeback-bytes-per-second 524288") {
+		t.Fatalf("args missing bandwidth: %v", args)
+	}
+	if extra := extraMountFlags(Preferences{}); len(extra) != 0 {
+		t.Fatalf("empty prefs flags = %v", extra)
+	}
+}
+
+func TestMountCommandArgsNetworkVolume(t *testing.T) {
+	disk := mountCommandArgs(WorkspaceConfig{Drive: "V", Address: "127.0.0.1:17890"}, "127.0.0.1:1", "")
+	for _, arg := range disk {
+		if arg == "-network-volume" || arg == "-volume-prefix" {
+			t.Fatalf("disk mount args included %q: %v", arg, disk)
+		}
+	}
+	net := mountCommandArgs(WorkspaceConfig{Drive: "V", Address: "127.0.0.1:17890", NetworkVolume: true}, "127.0.0.1:1", "")
+	found := false
+	for _, arg := range net {
+		if arg == "-network-volume" {
+			found = true
+		}
+		if arg == "-volume-prefix" {
+			t.Fatal("network mount passed -volume-prefix; WinFsp generates the prefix")
+		}
+	}
+	if !found {
+		t.Fatalf("network mount args missing -network-volume: %v", net)
+	}
+}
+
+func TestStatusIncludesWritebackEntries(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte(`{"entries":[{"path":"/src/main.go","state":"pending","size":12}]}`)
+	if err := os.WriteFile(filepath.Join(dir, "status.json"), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager("")
+	manager.state = "mounted"
+	manager.writebackDir = dir
+	status := manager.Status()
+	if len(status.Writeback) != 1 || status.Writeback[0].Path != "/src/main.go" || status.Writeback[0].State != "pending" {
+		t.Fatalf("Status().Writeback = %+v", status.Writeback)
+	}
+	report := manager.Diagnostics()
+	if report.Status.Mount == nil || report.Status.Mount.WritebackPending != 1 {
+		t.Fatalf("Diagnostics writeback pending = %+v", report.Status.Mount)
+	}
+	data, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "/src/main.go") {
+		t.Fatal("diagnostics leaked writeback path")
 	}
 }
 
@@ -211,7 +300,7 @@ func TestDiagnosticsExcludesPrivateWorkspaceAndRuntimeFields(t *testing.T) {
 	manager.workspace = WorkspaceConfig{
 		Name: private, Address: private, Workspace: private, Token: private, Drive: private,
 		ClientInstanceID: private, TLSCA: private, TLSServerName: private,
-		ScheduleAddr: private, WorkspaceID: private, RelayCredential: private, TLS: true, ReadOnly: true,
+		ScheduleAddr: private, WorkspaceID: private, RelayCredential: private, TLS: true, ReadOnly: true, NetworkVolume: true,
 	}
 	manager.lastError = private
 	manager.logs = []string{private}
@@ -225,7 +314,7 @@ func TestDiagnosticsExcludesPrivateWorkspaceAndRuntimeFields(t *testing.T) {
 			t.Fatalf("private field %q in shared report", field)
 		}
 	}
-	if report.SchemaVersion != 2 || report.Status.Mount == nil || !report.Status.Mount.Scheduled || !report.Status.Mount.ReadOnly || !report.Status.Mount.TLS {
+	if report.SchemaVersion != 2 || report.Status.Mount == nil || !report.Status.Mount.Scheduled || !report.Status.Mount.ReadOnly || !report.Status.Mount.TLS || !report.Status.Mount.NetworkVolume {
 		t.Fatal("report lost non-identifying configuration flags")
 	}
 	manager.state = "unmounted"
@@ -261,5 +350,91 @@ func TestShutdownStopsActiveMountProcess(t *testing.T) {
 	}
 	if status := manager.Status(); status.State != "unmounted" {
 		t.Fatalf("Status().State = %q, want unmounted", status.State)
+	}
+}
+
+func TestRememberTokenPersistsOutsideSettingsJSON(t *testing.T) {
+	previous := applyLaunchAtLoginSetting
+	applyLaunchAtLoginSetting = func(bool) error { return nil }
+	t.Cleanup(func() { applyLaunchAtLoginSetting = previous })
+
+	secret := "remember-token-secret"
+	store := wincred.Memory()
+	manager := NewManager("")
+	manager.preferencePath = filepath.Join(t.TempDir(), "DeveloperMount", "settings.json")
+	manager.tokens = store
+	manager.preferences.RememberToken = true
+	manager.lastWorkspace = sanitizeWorkspace(WorkspaceConfig{
+		Name: "lab", Address: "127.0.0.1:17890", Workspace: "/", Token: secret, Drive: "V",
+	})
+	if err := store.Put(secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.writeStoredSettings(); err != nil {
+		t.Fatalf("writeStoredSettings() error = %v", err)
+	}
+	data, err := os.ReadFile(manager.preferencePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), secret) {
+		t.Fatalf("settings JSON contains token bytes: %s", data)
+	}
+	if !strings.Contains(string(data), `"rememberToken": true`) {
+		t.Fatalf("settings missing rememberToken: %s", data)
+	}
+	got, ok, err := store.Get()
+	if err != nil || !ok || got != secret {
+		t.Fatalf("token store Get() = %q ok=%v err=%v", got, ok, err)
+	}
+
+	prefs := manager.Preferences()
+	prefs.RememberToken = false
+	if err := manager.SavePreferences(prefs); err != nil {
+		t.Fatalf("SavePreferences() error = %v", err)
+	}
+	if _, ok, err := store.Get(); err != nil || ok {
+		t.Fatalf("opt-out left token in store ok=%v err=%v", ok, err)
+	}
+	data, err = os.ReadFile(manager.preferencePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), secret) {
+		t.Fatalf("settings JSON still contains token: %s", data)
+	}
+}
+
+func TestTryAutoMountOffDoesNotMountAndWinFspFailureIsNamed(t *testing.T) {
+	previous := applyLaunchAtLoginSetting
+	applyLaunchAtLoginSetting = func(bool) error { return nil }
+	t.Cleanup(func() { applyLaunchAtLoginSetting = previous })
+	previousWinFsp := lookupWinFsp
+	t.Cleanup(func() { lookupWinFsp = previousWinFsp })
+
+	manager := NewManager("")
+	manager.preferencePath = filepath.Join(t.TempDir(), "DeveloperMount", "settings.json")
+	manager.tokens = wincred.Memory()
+	manager.lastWorkspace = WorkspaceConfig{Name: "lab", Address: "127.0.0.1:17890", Drive: "V"}
+	if err := manager.tokens.Put("remember-token-secret"); err != nil {
+		t.Fatal(err)
+	}
+
+	status, err := manager.TryAutoMount()
+	if err != nil {
+		t.Fatalf("TryAutoMount() with remember off error = %v", err)
+	}
+	if status.State != "unmounted" {
+		t.Fatalf("remember-off auto-mount state = %q", status.State)
+	}
+
+	manager.preferences.RememberToken = true
+	lookupWinFsp = func() string { return "" }
+	status, err = manager.TryAutoMount()
+	if err == nil {
+		t.Fatal("TryAutoMount() error = nil, want WinFsp failure")
+	}
+	if status.Failure == nil || status.Failure.Reason != "winfsp_missing" || status.Failure.Stage != "local" {
+		t.Fatalf("auto-mount failure = %+v, want local/winfsp_missing", status.Failure)
 	}
 }

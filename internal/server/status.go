@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"developer-mount/internal/buildinfo"
+	"developer-mount/internal/protocol"
 )
 
 var ServerVersion = buildinfo.Version
@@ -27,17 +30,20 @@ type RuntimeStatus struct {
 }
 
 type ServerStatus struct {
-	Name             string                  `json:"name"`
-	Version          string                  `json:"version"`
-	Addr             string                  `json:"addr"`
-	RootPath         string                  `json:"root_path"`
-	JournalRetention int                     `json:"journal_retention"`
-	StartedAt        string                  `json:"started_at"`
-	UptimeSeconds    int64                   `json:"uptime_seconds"`
-	Capabilities     []string                `json:"capabilities"`
-	Runtime          RuntimeStatus           `json:"runtime"`
-	Cache            MetadataCacheStats      `json:"cache"`
-	WorkspaceWatcher *workspaceWatcherStatus `json:"workspace_watcher,omitempty"`
+	Name             string                     `json:"name"`
+	Version          string                     `json:"version"`
+	Addr             string                     `json:"addr"`
+	RootPath         string                     `json:"root_path"`
+	JournalRetention int                        `json:"journal_retention"`
+	StartedAt        string                     `json:"started_at"`
+	UptimeSeconds    int64                      `json:"uptime_seconds"`
+	Capabilities     []string                   `json:"capabilities"`
+	Runtime          RuntimeStatus              `json:"runtime"`
+	Cache            MetadataCacheStats         `json:"cache"`
+	WorkspaceWatcher *workspaceWatcherStatus    `json:"workspace_watcher,omitempty"`
+	Mounts           []MountRecord              `json:"mounts,omitempty"`
+	WorkspaceProfile *protocol.WorkspaceProfile `json:"workspace_profile,omitempty"`
+	Git              *protocol.GitHint          `json:"git,omitempty"`
 }
 
 type HealthStatus struct {
@@ -51,6 +57,7 @@ var DefaultStatusCapabilities = []string{
 	"control", "metadata", "data", "events", "recovery",
 	"writable-mount", "directory-mutation", "workspace-profile",
 	"small-file-cache", "journal-polling", "external-workspace-watch",
+	"events-wait", "token-acl", "token-exchange",
 	"tls", "audit-jsonl",
 	"runtime-snapshot", "lock-wait-observer", "control-op-latency", "fault-log-observer",
 }
@@ -90,7 +97,44 @@ func (s *Server) SnapshotStatus(now time.Time) ServerStatus {
 		watcherStatus := s.workspaceWatcher.Status()
 		status.WorkspaceWatcher = &watcherStatus
 	}
+	status.Mounts = s.SnapshotMounts()
+	if s.Backend != nil {
+		info := s.Backend.ProfileInfo()
+		status.WorkspaceProfile = &info
+		status.Git = snapshotGit(s.Backend.rootPath)
+	}
 	return status
+}
+
+func snapshotGit(root string) *protocol.GitHint {
+	if root == "" {
+		return nil
+	}
+	headPath := filepath.Join(root, ".git", "HEAD")
+	data, err := os.ReadFile(headPath)
+	if err != nil {
+		return nil
+	}
+	hint := &protocol.GitHint{Present: true}
+	line := strings.TrimSpace(string(data))
+	if ref, ok := strings.CutPrefix(line, "ref: "); ok {
+		ref = strings.TrimSpace(ref)
+		if branch, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+			hint.Branch = branch
+		}
+		if sha, err := os.ReadFile(filepath.Join(root, ".git", filepath.FromSlash(ref))); err == nil {
+			hint.Head = strings.TrimSpace(string(sha))
+			if len(hint.Head) > 40 {
+				hint.Head = hint.Head[:40]
+			}
+		}
+		return hint
+	}
+	if len(line) > 40 {
+		line = line[:40]
+	}
+	hint.Head = line
+	return hint
 }
 
 func (s *Server) SnapshotHealth() (HealthStatus, int) {

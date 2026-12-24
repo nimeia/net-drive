@@ -16,6 +16,10 @@ import (
 
 func TestMain(m *testing.M) {
 	if os.Getenv("DEVMOUNT_STUB_MOUNT") == "1" {
+		if os.Getenv("DEVMOUNT_STUB_STALL") == "1" {
+			fmt.Fprintln(os.Stderr, "remount_required: stall timeout after 15s")
+			os.Exit(1)
+		}
 		target := os.Getenv("DEVMOUNT_ARGS_FILE")
 		if err := os.WriteFile(target, []byte(strings.Join(os.Args[1:], "\n")), 0o600); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -137,6 +141,25 @@ func newMountFixtureWithCandidates(t *testing.T, tcp, udp []string) mountFixture
 		RelayCredential: relayCredential,
 	}
 	return mountFixture{manager: manager, config: config, scheduler: scheduler, argsFile: argsFile, serverAddr: serverLn.Addr().String()}
+}
+
+func TestMountAppliesNetworkVolumePreference(t *testing.T) {
+	f := newMountFixture(t)
+	f.manager.preferences.NetworkVolume = true
+	if _, err := f.manager.Mount(f.config); err != nil {
+		t.Fatalf("Mount() error = %v", err)
+	}
+	data, err := os.ReadFile(f.argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := string(data)
+	if !strings.Contains(args, "-network-volume") {
+		t.Fatalf("mount with NetworkVolume preference omitted -network-volume:\n%s", args)
+	}
+	if strings.Contains(args, "-volume-prefix") {
+		t.Fatalf("mount passed -volume-prefix:\n%s", args)
+	}
 }
 
 func TestMountArgumentsUseLocalEndpoint(t *testing.T) {

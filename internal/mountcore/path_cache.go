@@ -24,7 +24,7 @@ func (c cachedPath) expired(now time.Time) bool {
 
 func (m *Mount) cachePathLocked(path string, entry protocol.NodeInfo) {
 	now := time.Now()
-	m.storeCachedPathLocked(m.cacheKey(path), cachedPath{path: path, entry: entry, expiresAt: now.Add(m.opts.PathCacheTTL)}, now)
+	m.storeCachedPathLocked(m.cacheKey(path), cachedPath{path: path, entry: entry, expiresAt: now.Add(gitPathCacheTTL(path, m.opts.PathCacheTTL))}, now)
 }
 
 // Rotate over a dense slice of keys so inserts can reclaim expired paths

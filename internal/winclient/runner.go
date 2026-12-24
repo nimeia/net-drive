@@ -36,7 +36,7 @@ func (Runner) Execute(ctx context.Context, config Config, op Operation) (string,
 	if err != nil {
 		return "", err
 	}
-	authResp, err := cli.Auth(config.Token)
+	authResp, err := cli.Authenticate(config.Token)
 	if err != nil {
 		return "", err
 	}

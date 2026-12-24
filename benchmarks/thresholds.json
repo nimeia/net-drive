@@ -12,5 +12,20 @@
     }
   },
   "BenchmarkJournalPoll": { "max_ns_per_op": 1000000, "max_allocs_per_op": 32 },
-  "BenchmarkEncodeDecodeFrame": { "max_ns_per_op": 50000, "max_allocs_per_op": 16 }
+  "BenchmarkEncodeDecodeFrame": { "max_ns_per_op": 50000, "max_allocs_per_op": 16 },
+  "BenchmarkGitStatusWalk1000": {
+    "max_ns_per_op": 200000000,
+    "max_allocs_per_op": 65536,
+    "goos": {
+      "windows": { "max_ns_per_op": 500000000 }
+    }
+  },
+  "BenchmarkWatchPollWait": { "max_ns_per_op": 5000000, "max_allocs_per_op": 64 },
+  "BenchmarkEditorSaveFlush": {
+    "max_ns_per_op": 20000000,
+    "max_allocs_per_op": 512,
+    "goos": {
+      "windows": { "max_ns_per_op": 50000000 }
+    }
+  }
 }

@@ -10,14 +10,18 @@ import (
 
 	"developer-mount/internal/buildinfo"
 	"developer-mount/internal/desktop"
+	"developer-mount/internal/protocol"
+	"developer-mount/internal/winpolicy"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 type BootstrapState struct {
-	Version     string              `json:"version"`
-	Status      desktop.MountStatus `json:"status"`
-	Preferences desktop.Preferences `json:"preferences"`
+	Version          string                    `json:"version"`
+	Status           desktop.MountStatus       `json:"status"`
+	Preferences      desktop.Preferences       `json:"preferences"`
+	DrivePolicy      winpolicy.DrivePolicy     `json:"drivePolicy"`
+	WorkspaceProfile protocol.WorkspaceProfile `json:"workspaceProfile"`
 }
 
 type DesktopApp struct {
@@ -33,6 +37,9 @@ func NewDesktopApp(mountBinary string) *DesktopApp {
 
 func (a *DesktopApp) Startup(ctx context.Context) {
 	a.ctx = ctx
+	if a.manager.Preferences().RememberToken {
+		_, _ = a.manager.TryAutoMount()
+	}
 }
 
 func (a *DesktopApp) Shutdown(context.Context) {
@@ -41,10 +48,20 @@ func (a *DesktopApp) Shutdown(context.Context) {
 
 func (a *DesktopApp) Bootstrap() BootstrapState {
 	return BootstrapState{
-		Version:     buildinfo.Version,
-		Status:      a.manager.Status(),
-		Preferences: a.manager.Preferences(),
+		Version:          buildinfo.Version,
+		Status:           a.manager.Status(),
+		Preferences:      a.manager.Preferences(),
+		DrivePolicy:      a.manager.DrivePolicy(),
+		WorkspaceProfile: a.manager.WorkspaceProfile(),
 	}
+}
+
+func (a *DesktopApp) WorkspaceProfile() protocol.WorkspaceProfile {
+	return a.manager.WorkspaceProfile()
+}
+
+func (a *DesktopApp) DrivePolicy() winpolicy.DrivePolicy {
+	return a.manager.DrivePolicy()
 }
 
 func (a *DesktopApp) CheckWorkspace(config desktop.WorkspaceConfig) (desktop.CheckResult, error) {

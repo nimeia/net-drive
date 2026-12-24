@@ -198,7 +198,7 @@ func newNativeFileSystem(dllPath string, config HostConfig, callbacks *Callbacks
 	}
 	handle.iface = iface
 	params := defaultVolumeParams(config, callbacks)
-	devicePath, err := syscall.UTF16PtrFromString(winfspDiskDeviceName)
+	devicePath, err := syscall.UTF16PtrFromString(config.DeviceName())
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +321,7 @@ func defaultVolumeParams(config HostConfig, callbacks *Callbacks) nativeVolumePa
 	putUint32(params[:], 16, uint32(time.Now().Unix()))
 	putUint32(params[:], 24, 300000)
 	putUint32(params[:], 28, 1000)
-	putUint32(params[:], 32, 1000)
+	putUint32(params[:], 32, 0) // FileInfoTimeout: always query so Flush then GetFileAttributes is fresh
 	fileSystemAttributes := uint32(0)
 	fileSystemAttributes |= 1 << 1 // CasePreservedNames
 	fileSystemAttributes |= 1 << 2 // UnicodeOnDisk
@@ -333,10 +333,13 @@ func defaultVolumeParams(config HostConfig, callbacks *Callbacks) nativeVolumePa
 	putUint32(params[:], 36, fileSystemAttributes)
 	additionalFlags := uint32(0)
 	additionalFlags |= 1 << 10 // PostCleanupWhenModifiedOnly
+	additionalFlags |= 1 << 14 // FlushAndPurgeOnCleanup
 	additionalFlags |= 1 << 16 // UmFileContextIsUserContext2
 	putUint32(params[:], 36, fileSystemAttributes|additionalFlags)
-	copyUTF16At(params[:], 424, 16, "devmnt")
-	if strings.HasPrefix(config.MountPoint, `\\`) {
+	copyUTF16At(params[:], 424, 16, config.FileSystemName())
+	if prefix := config.ResolvedVolumePrefix(); prefix != "" {
+		copyUTF16At(params[:], 40, 192, prefix)
+	} else if strings.HasPrefix(config.MountPoint, `\\`) {
 		copyUTF16At(params[:], 40, 192, config.VolumePrefix)
 	}
 	return params

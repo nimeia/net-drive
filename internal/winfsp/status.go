@@ -51,6 +51,8 @@ func mapError(err error) NTStatus {
 		return StatusAccessDenied
 	case errors.Is(err, mountcore.ErrUnsupported):
 		return StatusNotSupported
+	case errors.Is(err, mountcore.ErrAlreadyExists):
+		return StatusObjectNameCollision
 	}
 	var protocolErr *clientcore.ProtocolError
 	if errors.As(err, &protocolErr) {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"developer-mount/internal/server"
+	"developer-mount/internal/winpolicy"
 )
 
 func requireFailure(t *testing.T, failure *ConnectionFailure, stage, reason string) {
@@ -34,13 +35,17 @@ func TestCheckRecordsFailureUntilSuccess(t *testing.T) {
 		{"local", "invalid_config", func(c *WorkspaceConfig) { c.Token = "" }},
 		{"local", "winfsp_missing", func(*WorkspaceConfig) { lookupWinFsp = func() string { return "" } }},
 		{"local", "drive_busy", func(*WorkspaceConfig) { lookupDriveFree = func(string) bool { return false } }},
+		{"local", "drive_policy", func(c *WorkspaceConfig) {
+			loadDrivePolicy = func() winpolicy.DrivePolicy { return winpolicy.DrivePolicy{Allowed: []string{"Z"}} }
+			c.Drive = "V"
+		}},
 		{"schedule", "workspace_offline", func(c *WorkspaceConfig) { c.WorkspaceID = "unregistered" }},
 		{"tls", "tls_config", func(c *WorkspaceConfig) { c.TLS, c.TLSCA = true, filepath.Join(t.TempDir(), "missing.crt") }},
 		{"auth", "auth_failed", func(c *WorkspaceConfig) { c.Token = "incorrect-token" }},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
-			winFsp, drive := lookupWinFsp, lookupDriveFree
-			defer func() { lookupWinFsp, lookupDriveFree = winFsp, drive }()
+			winFsp, drive, policy := lookupWinFsp, lookupDriveFree, loadDrivePolicy
+			defer func() { lookupWinFsp, lookupDriveFree, loadDrivePolicy = winFsp, drive, policy }()
 			c := f.config
 			tc.change(&c)
 			if result, err := f.manager.Check(c); err == nil || result.Message == "" {
@@ -146,6 +151,16 @@ func TestOlderFailedCheckCannotOverrideMount(t *testing.T) {
 	if s.State != "mounted" || s.Workspace.WorkspaceID != f.config.WorkspaceID || s.Failure != nil {
 		t.Fatal("another check disturbed a mounted workspace")
 	}
+}
+
+func TestMountStallTimeoutSetsRemountRequired(t *testing.T) {
+	f := newMountFixture(t)
+	f.manager.extraEnv = append(f.manager.extraEnv, "DEVMOUNT_STUB_STALL=1")
+	s, err := f.manager.Mount(f.config)
+	if err == nil || s.State != "error" {
+		t.Fatalf("stall stub did not fail the mount: status=%+v err=%v", s, err)
+	}
+	requireFailure(t, s.Failure, "mount", "remount_required")
 }
 
 func TestMountFailureCapturesExitAndReleasesSecrets(t *testing.T) {

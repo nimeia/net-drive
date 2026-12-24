@@ -13,11 +13,23 @@ type WatchOptions struct {
 	Recursive bool
 	PollEvery time.Duration
 	MaxEvents uint32
+	// PushWait, when set, asks the server to hold PollEvents until an event
+	// arrives or the wait elapses. Journal poll remains the resync fallback.
+	PushWait time.Duration
 	// InvalidateOnOverflow skips the subtree download for clients whose
 	// OnResync callback discards all cached state and refetches on demand.
 	InvalidateOnOverflow bool
 	OnEvents             func([]protocol.WatchEvent) error
 	OnResync             func(protocol.ResyncResp) error
+	OnHealth             func(WatchHealth)
+}
+
+type WatchHealth struct {
+	LastEventAt   time.Time
+	LastResyncAt  time.Time
+	OverflowCount uint64
+	JournalLag    uint64
+	Degraded      bool
 }
 
 func (c *Client) Subscribe(nodeID uint64, recursive bool) (protocol.SubscribeResp, error) {
@@ -30,7 +42,11 @@ func (c *Client) Subscribe(nodeID uint64, recursive bool) (protocol.SubscribeRes
 }
 
 func (c *Client) PollEvents(watchID, afterSeq uint64, maxEvents uint32) (protocol.PollEventsResp, error) {
-	resp, err := requestDecode[protocol.PollEventsResp](c, protocol.ChannelEvents, protocol.OpcodePollEventsReq, protocol.PollEventsReq{WatchID: watchID, AfterSeq: afterSeq, MaxEvents: maxEvents})
+	return c.pollEvents(watchID, afterSeq, maxEvents, 0)
+}
+
+func (c *Client) pollEvents(watchID, afterSeq uint64, maxEvents, waitMS uint32) (protocol.PollEventsResp, error) {
+	resp, err := requestDecode[protocol.PollEventsResp](c, protocol.ChannelEvents, protocol.OpcodePollEventsReq, protocol.PollEventsReq{WatchID: watchID, AfterSeq: afterSeq, MaxEvents: maxEvents, WaitMS: waitMS})
 	if err != nil {
 		return protocol.PollEventsResp{}, err
 	}
@@ -91,6 +107,10 @@ func (c *Client) MaintainWatch(ctx context.Context, opts WatchOptions) error {
 	if opts.MaxEvents == 0 {
 		opts.MaxEvents = 256
 	}
+	if opts.PushWait <= 0 {
+		opts.PushWait = opts.PollEvery
+	}
+	health := WatchHealth{}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -110,7 +130,8 @@ func (c *Client) MaintainWatch(ctx context.Context, opts WatchOptions) error {
 			watch, _ = c.trackedWatch(opts.NodeID, opts.Recursive)
 		}
 
-		resp, err := c.PollEvents(watch.WatchID, watch.LastAckedSeq, opts.MaxEvents)
+		waitMS := uint32(opts.PushWait / time.Millisecond)
+		resp, err := c.pollEvents(watch.WatchID, watch.LastAckedSeq, opts.MaxEvents, waitMS)
 		if err != nil {
 			var protocolErr *ProtocolError
 			if errors.As(err, &protocolErr) && protocolErr.Code == protocol.ErrWatchNotFound {
@@ -124,7 +145,13 @@ func (c *Client) MaintainWatch(ctx context.Context, opts WatchOptions) error {
 			continue
 		}
 
-		if resp.NeedsResync {
+		if resp.NeedsResync || resp.Overflow {
+			health.OverflowCount++
+			health.Degraded = true
+			health.LastResyncAt = time.Now()
+			if opts.OnHealth != nil {
+				opts.OnHealth(health)
+			}
 			snapshot := protocol.ResyncResp{WatchID: watch.WatchID, SnapshotSeq: resp.LatestSeq}
 			if !opts.InvalidateOnOverflow || opts.OnResync == nil {
 				snapshot, err = c.Resync(watch.WatchID)
@@ -143,8 +170,14 @@ func (c *Client) MaintainWatch(ctx context.Context, opts WatchOptions) error {
 					return err
 				}
 			}
-			if _, err := c.AckEvents(watch.WatchID, snapshot.SnapshotSeq); err != nil && !retryableWatchError(err) {
-				return err
+			if _, err := c.AckEvents(watch.WatchID, snapshot.SnapshotSeq); err != nil {
+				if !retryableWatchError(err) {
+					return err
+				}
+				if !waitForRetry(ctx, opts.PollEvery) {
+					return nil
+				}
+				continue
 			}
 		} else if len(resp.Events) > 0 {
 			if opts.OnEvents != nil {
@@ -153,12 +186,24 @@ func (c *Client) MaintainWatch(ctx context.Context, opts WatchOptions) error {
 				}
 			}
 			lastSeq := resp.Events[len(resp.Events)-1].EventSeq
-			if _, err := c.AckEvents(watch.WatchID, lastSeq); err != nil && !retryableWatchError(err) {
-				return err
+			if _, err := c.AckEvents(watch.WatchID, lastSeq); err != nil {
+				if !retryableWatchError(err) {
+					return err
+				}
+				if !waitForRetry(ctx, opts.PollEvery) {
+					return nil
+				}
+				continue
 			}
-		}
-
-		if !waitForRetry(ctx, opts.PollEvery) {
+			health.LastEventAt = time.Now()
+			health.Degraded = false
+			if resp.LatestSeq >= lastSeq {
+				health.JournalLag = resp.LatestSeq - lastSeq
+			}
+			if opts.OnHealth != nil {
+				opts.OnHealth(health)
+			}
+		} else if !waitForRetry(ctx, opts.PollEvery) {
 			return nil
 		}
 	}

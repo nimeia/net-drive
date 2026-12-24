@@ -12,8 +12,6 @@ import (
 	"unsafe"
 )
 
-const winfspDiskDeviceName = `WinFsp.Disk`
-
 func probeBinding(config HostConfig) (BindingInfo, error) {
 	requested := normalizeRequestedBackend(config.Backend)
 	info := BindingInfo{RequestedBackend: requested, Backend: "winfsp-native-preflight", EffectiveBackend: "winfsp-native-preflight", Available: false, MountPoint: config.MountPoint}
@@ -49,7 +47,7 @@ func probeBinding(config HostConfig) (BindingInfo, error) {
 		info.PreflightOK = true
 		info.Note = "WinFsp DLL loaded. Native preflight is skipped for drive-letter and local directory mount points; syntax and occupancy are validated locally before start."
 	} else {
-		if err := preflightMount(dllPath, config.MountPoint); err != nil {
+		if err := preflightMount(dllPath, config.MountPoint, config.DeviceName()); err != nil {
 			info.PreflightError = err.Error()
 			return info, err
 		}
@@ -189,7 +187,7 @@ func dedupeNonEmpty(values []string) []string {
 	return result
 }
 
-func preflightMount(dllPath, mountPoint string) error {
+func preflightMount(dllPath, mountPoint, deviceName string) error {
 	dll, err := syscall.LoadDLL(dllPath)
 	if err != nil {
 		return fmt.Errorf("load %s: %w", dllPath, err)
@@ -199,7 +197,10 @@ func preflightMount(dllPath, mountPoint string) error {
 	if err != nil {
 		return fmt.Errorf("find FspFileSystemPreflight: %w", err)
 	}
-	devicePath, err := syscall.UTF16PtrFromString(winfspDiskDeviceName)
+	if strings.TrimSpace(deviceName) == "" {
+		deviceName = DeviceNameDisk
+	}
+	devicePath, err := syscall.UTF16PtrFromString(deviceName)
 	if err != nil {
 		return err
 	}
